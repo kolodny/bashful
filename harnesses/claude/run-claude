@@ -1,0 +1,17 @@
+#!/bin/sh
+# Usage: run-claude <shell> -c <script>
+# Saves runs in Claude's session temp folder (found by glob, which zsh's
+# startup can't do safely, hence a separate sh).
+self=$(readlink -f "$0")
+root=""
+[ -n "$CLAUDE_CODE_SESSION_ID" ] && for d in "${CLAUDE_CODE_TMPDIR:-/tmp}"/claude*/*/"$CLAUDE_CODE_SESSION_ID"; do
+  [ -d "$d" ] && root="$d/bashful" && break
+done
+# The model's command is the first eval in Claude's script.
+label=$(python3 -I -c '
+import re, shlex, sys
+s = sys.argv[1]
+lex = shlex.shlex(s[re.search(r"\beval \x27", s).end() - 1:], posix=True)
+lex.whitespace_split = True
+sys.stdout.write(lex.get_token())' "$3" 2>/dev/null)
+exec "${self%/*}/../../core/run" "${root:-${TMPDIR:-/tmp}/bashful/claude}" --label "$label" "$@"

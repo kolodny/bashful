@@ -1,0 +1,7 @@
+{
+  "name": "bashful",
+  "owner": { "name": "kolodny" },
+  "plugins": [
+    { "name": "bashful", "source": "./" }
+  ]
+}

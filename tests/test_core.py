@@ -1,0 +1,222 @@
+"""Core tests: python3 -m unittest  (from the repo root)
+
+Runs commands through core/run (strace when it works here) and through shimrun.py
+directly (the backend used without strace), checking what each saves.
+"""
+import os, re, shutil, signal, subprocess, sys, tempfile, time, unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CORE = os.path.join(ROOT, 'core')
+SHELLS = [s for s in (shutil.which('zsh'), shutil.which('bash')) if s]
+STRACE = sys.platform.startswith('linux') and subprocess.call(
+    ['strace', '-f', '-o', os.devnull, 'true'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0 \
+    if shutil.which('strace') else False
+BACKENDS = (['strace'] if STRACE else []) + ['shims']
+
+
+def read(path):
+    with open(path) as f:
+        return f.read()
+
+
+def env(**extra):
+    e = {k: v for k, v in os.environ.items() if k != 'BASHFUL_ACTIVE'}
+    e.update(extra)
+    return e
+
+
+class Run:
+    def __init__(self, root, proc, seconds):
+        self.rc, self.out, self.err, self.seconds = proc.returncode, proc.stdout, proc.stderr, seconds
+        runs = [os.path.join(root, d) for d in os.listdir(root)] if os.path.isdir(root) else []
+        self.dir = runs[0] if len(runs) == 1 else None
+        self.index = read(os.path.join(self.dir, '0-index.txt')) if self.dir else ''
+
+    def parts(self):
+        """{program name: (stdout, stderr)} of each saved part."""
+        found = {}
+        for f in sorted(os.listdir(self.dir)):
+            m = re.match(r'\d+-(.+)\.out$', f)
+            if m:
+                err = os.path.join(self.dir, f[:-4] + '.err')
+                found[m.group(1)] = (read(os.path.join(self.dir, f)), read(err) if os.path.exists(err) else '')
+        return found
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='bashful-test-')
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def run_cmd(self, backend, shell, cmd, label='', stdin=None, timeout=30, **extra):
+        """Runs cmd the way a harness would; returns what was saved."""
+        root = os.path.join(self.tmp, 'runs-%d' % len(os.listdir(self.tmp)))
+        if backend == 'strace':
+            argv = [os.path.join(CORE, 'run'), root] + (['--label', label] if label else []) + [shell, '-c', cmd]
+            out_dir = root
+        else:
+            out_dir = os.path.join(root, 'run')
+            argv = [sys.executable, '-I', os.path.join(CORE, 'shimrun.py'), out_dir, label, shell, '-c', cmd]
+        # Output goes to files: a background job holds a pipe open after the command ends.
+        with open(os.path.join(self.tmp, 'out'), 'w+') as o, open(os.path.join(self.tmp, 'err'), 'w+') as e:
+            start = time.time()
+            p = subprocess.run(argv, input=stdin, stdout=o, stderr=e, text=True, timeout=timeout, env=env(**extra))
+            seconds = time.time() - start
+            o.seek(0); e.seek(0)
+            p.stdout, p.stderr = o.read(), e.read()
+        return Run(os.path.dirname(out_dir) if backend == 'shims' else out_dir, p, seconds)
+
+    def each(self):
+        return [(b, sh) for b in BACKENDS for sh in SHELLS]
+
+
+class Capture(Base):
+    def test_pipeline(self):
+        cmd = 'printf "q\\nw\\n" | sort -r | head -1; exit 3'
+        for b, sh in self.each():
+            with self.subTest(backend=b, shell=os.path.basename(sh)):
+                r = self.run_cmd(b, sh, cmd)
+                self.assertEqual((r.rc, r.out), (3, 'w\n'))
+                self.assertIn('command: ' + cmd, r.index)
+                parts = r.parts()
+                self.assertEqual(parts['sort'][0], 'w\nq\n')
+                self.assertEqual(parts['head'][0], 'w\n')
+                self.assertRegex(r.index, r'  2/0 +4/0 +sort -r\n')
+                self.assertIn("Each stage's output was saved to: ", r.err)
+
+    def test_failed_stage_named_on_stderr(self):
+        for b, sh in self.each():
+            with self.subTest(backend=b, shell=os.path.basename(sh)):
+                r = self.run_cmd(b, sh, 'echo a | sh -c "cat; exit 3" | cat')
+                self.assertRegex(r.err, r'\. \d+-sh exited 3\.\n')
+                self.assertNotRegex(self.run_cmd(b, sh, 'yes | head -1').err, 'exited')
+
+    def test_stderr_saved(self):
+        for b, sh in self.each():
+            with self.subTest(backend=b, shell=os.path.basename(sh)):
+                r = self.run_cmd(b, sh, 'ls /nonexistent-bashful | cat')
+                self.assertIn('nonexistent-bashful', r.parts()['ls'][1])
+                self.assertIn('nonexistent-bashful', r.err)   # still reaches the real stderr
+
+    def test_stdin_passes_through(self):
+        for b, sh in self.each():
+            with self.subTest(backend=b, shell=os.path.basename(sh)):
+                r = self.run_cmd(b, sh, 'cat | tr a b', stdin='aaa\n')
+                self.assertEqual(r.out, 'bbb\n')
+                self.assertEqual(r.parts()['cat'][0], 'aaa\n')
+
+    def test_subshell_and_command_substitution(self):
+        for b, sh in self.each():
+            with self.subTest(backend=b, shell=os.path.basename(sh)):
+                r = self.run_cmd(b, sh, 'echo "x=$(echo hi | tr h H)" | cat')
+                self.assertEqual(r.out, 'x=Hi\n')
+                self.assertEqual(r.parts()['tr'][0], 'Hi\n')
+
+    def test_label(self):
+        for b, sh in self.each():
+            with self.subTest(backend=b, shell=os.path.basename(sh)):
+                r = self.run_cmd(b, sh, 'echo a | cat | tr a b', label='the label')
+                self.assertIn('command: the label', r.index)
+
+    def test_single_process_leaves_nothing(self):
+        for b, sh in self.each():
+            with self.subTest(backend=b, shell=os.path.basename(sh)):
+                r = self.run_cmd(b, sh, 'echo a')
+                self.assertEqual((r.rc, r.out, r.dir), (0, 'a\n', None))
+
+
+class Wrapper(Base):
+    """env-file.sh wraps functions that run a program by path (Claude's grep, find, rg)."""
+    def test_function_running_by_path_is_saved_in_order(self):
+        env_file = os.path.join(ROOT, 'harnesses', 'claude', 'env-file.sh')
+        grep = shutil.which('grep')
+        cmd = ('mygrep() { ARGV0=x %s "$@"; }; BASHFUL_ACTIVE=1; . %s; '
+               'seq 5 | mygrep -v 3 | wc -l; echo a | mygrep -q b' % (grep, env_file))
+        for sh in SHELLS:
+            for _ in range(3):   # ordering was a race
+                with self.subTest(shell=os.path.basename(sh)):
+                    r = self.run_cmd('shims', sh, cmd)
+                    self.assertEqual(re.findall(r'^  \d+-(\w+)\s+(\d+)', r.index, re.M),
+                                     [('seq', '0'), ('mygrep', '0'), ('wc', '0'), ('mygrep', '1')])
+                    self.assertEqual(read(os.path.join(r.dir, '2-mygrep.out')), '1\n2\n4\n5\n')
+
+
+class Exits(Base):
+    def test_exit_code(self):
+        for b, sh in self.each():
+            with self.subTest(backend=b, shell=os.path.basename(sh)):
+                self.assertEqual(self.run_cmd(b, sh, 'echo a | cat; exit 7').rc, 7)
+
+    def test_killed_by_signal(self):
+        for b, sh in self.each():
+            with self.subTest(backend=b, shell=os.path.basename(sh)):
+                r = self.run_cmd(b, sh, 'sleep 0.1 | cat; kill -TERM $$')
+                self.assertEqual(r.rc, 128 + signal.SIGTERM)
+
+    def test_sigpipe_ends_pipeline(self):
+        for b, sh in self.each():
+            with self.subTest(backend=b, shell=os.path.basename(sh)):
+                r = self.run_cmd(b, sh, 'yes | head -2', timeout=20)
+                self.assertEqual((r.rc, r.out), (0, 'y\ny\n'))
+
+    def test_background_job_does_not_hold_the_command(self):
+        for b, sh in self.each():
+            with self.subTest(backend=b, shell=os.path.basename(sh)):
+                r = self.run_cmd(b, sh, '(sleep 3; echo late) & echo now | cat')
+                self.assertEqual(r.out, 'now\n')
+                self.assertLess(r.seconds, 2.5)
+
+    def test_interrupt(self):
+        for b, sh in self.each():
+            with self.subTest(backend=b, shell=os.path.basename(sh)):
+                root = os.path.join(self.tmp, 'int-%s-%s' % (b, os.path.basename(sh)))
+                argv = ([os.path.join(CORE, 'run'), root] if b == 'strace' else
+                        [sys.executable, '-I', os.path.join(CORE, 'shimrun.py'), os.path.join(root, 'run'), ''])
+                p = subprocess.Popen(argv + [sh, '-c', 'sleep 30 | cat'], env=env(), start_new_session=True,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                time.sleep(1.5)
+                os.killpg(p.pid, signal.SIGINT)
+                self.assertEqual(p.wait(timeout=10), 128 + signal.SIGINT)
+                names = os.listdir(os.path.join(root, os.listdir(root)[0]))
+                self.assertIn('0-index.txt', names)
+
+
+class Untraced(Base):
+    def run_plain(self, cmd, **extra):
+        root = os.path.join(self.tmp, 'runs')
+        p = subprocess.run([os.path.join(CORE, 'run'), root, SHELLS[0], '-c', cmd],
+                           capture_output=True, text=True, timeout=30, env=env(**extra))
+        return p, os.path.isdir(root) and os.listdir(root)
+
+    def test_nested_run_is_plain(self):
+        p, saved = self.run_plain('echo a | cat; exit 5', BASHFUL_ACTIVE='1')
+        self.assertEqual((p.returncode, p.stdout, saved), (5, 'a\n', False))
+
+    def test_without_python(self):
+        bin_dir = os.path.join(self.tmp, 'bin')   # just what core/run itself needs
+        os.mkdir(bin_dir)
+        for tool in ('readlink', 'date'):
+            os.symlink(shutil.which(tool), os.path.join(bin_dir, tool))
+        p, saved = self.run_plain('echo a; exit 4', PATH=bin_dir)
+        self.assertEqual((p.returncode, p.stdout, saved), (4, 'a\n', False))
+
+
+class Sweep(Base):
+    def test_oldest_finished_runs_deleted_past_1gb(self):
+        root = os.path.join(self.tmp, 'runs')
+        dead = 2 ** 22 + 12345   # above any real pid limit
+        for i, pid in enumerate([dead, dead + 1, os.getpid()]):
+            d = os.path.join(root, '%d-%d' % (i, pid))
+            os.makedirs(d)
+            with open(os.path.join(d, '1-x.out'), 'wb') as f:
+                f.truncate(450 << 20)   # sparse
+            os.utime(os.path.join(d, '1-x.out'), (1000 + i, 1000 + i))
+        subprocess.run([os.path.join(CORE, 'run'), root, SHELLS[0], '-c', 'true'], env=env(), timeout=30)
+        left = sorted(os.listdir(root))
+        self.assertNotIn('0-%d' % dead, left)                          # oldest finished: deleted
+        self.assertIn('1-%d' % (dead + 1), left)                       # under 1 GB again: kept
+        self.assertIn('2-%d' % os.getpid(), left)                      # still running: kept
+
+
+if __name__ == '__main__':
+    unittest.main()

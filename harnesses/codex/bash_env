@@ -1,0 +1,11 @@
+# Codex sets BASH_ENV to this file; see zsh/.zshenv. bash reads it after the
+# login profile, so the re-run uses plain -c.
+__bashful_dest=${BASH_SOURCE[0]%/*}
+__bashful_core=$__bashful_dest/../../core
+__bashful_cmd=${BASH_EXECUTION_STRING-}
+__bashful_shell=$BASH
+__bashful_flag=-c
+__bashful_keep=
+[ -n "$__bashful_cmd" ] && [ -z "${BASHFUL_ACTIVE-}" ] && . "$__bashful_dest/enter.sh"
+[ -n "$__bashful_keep" ] || unset BASH_ENV ZDOTDIR
+unset __bashful_dest __bashful_core __bashful_cmd __bashful_shell __bashful_flag __bashful_keep

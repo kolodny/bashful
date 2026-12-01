@@ -1,0 +1,38 @@
+#!/bin/sh
+# shimrun.py links every program name on PATH to this file. Run as <name>, it
+# runs the real <name> with stdout/stderr copied into the run folder through
+# tee. It must not run anything by name: the shim folder is first on PATH.
+name=${0##*/}
+real=""
+IFS=:
+for dir in $PATH; do
+  [ "$dir" = "$BASHFUL_SHIM_DIR" ] && continue
+  cand="$dir/$name"
+  [ -x "$cand" ] && [ ! -d "$cand" ] && [ ! "$cand" -ef "$0" ] && { real=$cand; break; }
+done
+unset IFS
+[ -n "$real" ] || { printf '%s: command not found\n' "$name" >&2; exit 127; }
+
+# Outside a run (e.g. a background job outliving it), or nested too deep: run it plainly.
+depth=${BASHFUL_SHIM_DEPTH:-0}
+[ -d "$BASHFUL_SHIM_FIFOS" ] && [ "$depth" -lt 64 ] || exec "$real" "$@"
+BASHFUL_SHIM_DEPTH=$((depth + 1)); export BASHFUL_SHIM_DEPTH
+
+fifo=$BASHFUL_SHIM_FIFOS/$$ run=$BASHFUL_SHIM_RUN/$$
+"$BASHFUL_SHIM_MKFIFO" "$fifo.o" "$fifo.e" 2>/dev/null || exec "$real" "$@"
+{ printf '%s\n' "$name"; for a in "$@"; do printf '%s\0' "$a"; done; } 2>/dev/null > "$run.meta"
+"$BASHFUL_SHIM_TEE" -a "$run.out" < "$fifo.o" 2>/dev/null &
+"$BASHFUL_SHIM_TEE" -a "$run.err" < "$fifo.e" >&2 2>/dev/null &
+
+# Record the exit code even if signalled, then die of the same signal.
+sig=""
+trap 'sig=INT' INT
+trap 'sig=TERM' TERM
+trap 'sig=HUP' HUP
+"$real" "$@" > "$fifo.o" 2> "$fifo.e"
+rc=$?
+wait
+printf '%s\n' "$rc" 2>/dev/null > "$run.exit"
+"$BASHFUL_SHIM_RM" -f "$fifo.o" "$fifo.e"
+[ -n "$sig" ] && { trap - "$sig"; kill -s "$sig" $$; }
+exit "$rc"

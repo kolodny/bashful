@@ -1,0 +1,69 @@
+# bashful
+
+Saves what each stage of an agent's pipeline wrote, so `build | grep error | head`
+still leaves you the full build output, not just the lines that made it
+through. Also covers each command in `a && b`, subshells and `$(...)`. When a
+command starts a second process, stderr gets one line when it ends, naming the
+folder and any stage before the last that exited nonzero:
+
+```
+[bashful] Each stage's output was saved to: /tmp/claude-1000/<project>/<session>/bashful/<run>/ (index: 0-index.txt). 2-grep exited 1.
+```
+
+`0-index.txt` lists each part with its exit code, line and byte counts and command (with
+strace, also where stdin, stdout and stderr pointed). Each part's output is in
+`<part>.out` and `<part>.err`, written live. Commands that run a single process
+leave nothing.
+
+## Install
+
+**Claude Code**
+
+```bash
+claude plugin marketplace add kolodny/bashful
+claude plugin install bashful@bashful
+```
+
+**pi**
+
+```bash
+pi install git:github.com/kolodny/bashful
+```
+
+**Codex**: clone the repo, then add to `~/.codex/config.toml` with the clone's
+absolute path:
+
+```bash
+git clone https://github.com/kolodny/bashful ~/bashful
+```
+
+```toml
+[shell_environment_policy.set]
+ZDOTDIR = "/home/you/bashful/harnesses/codex/zsh"
+BASH_ENV = "/home/you/bashful/harnesses/codex/bash_env"
+```
+
+Runs are saved in the temp folder: Claude's session folder, `bashful/pi/` and
+`bashful/codex/`. Once a folder passes 1 GB, the oldest runs are deleted.
+
+## Testing
+
+Run the test suite with:
+
+```sh
+python3 -m unittest
+```
+
+## Limits
+
+- Needs `python3` 3.6+, and `strace` for the full report. Without strace
+  (macOS, Codex's sandbox) it misses builtins, programs run by path, and
+  folders added to `PATH` during the command, and programs see a pipe instead
+  of a terminal.
+- When it can't save (e.g. a read-only temp folder), it runs the command as
+  is, silently. Set `BASHFUL_DEBUG=1` to print why.
+- Output of background processes after the command ends isn't saved.
+- Windows: tested with Git Bash and native Windows Python; output is saved
+  when the command ends, not live.
+- Codex: needs zsh or bash as your login shell; overrides any `ZDOTDIR` or
+  `BASH_ENV` you export.
