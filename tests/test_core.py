@@ -48,7 +48,7 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix='bashful-test-')
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
-    def run_cmd(self, backend, shell, cmd, label='', stdin=None, timeout=30, **extra):
+    def run_cmd(self, backend, shell, cmd, label='', stdin=None, timeout=30, merged=False, **extra):
         """Runs cmd the way a harness would; returns what was saved."""
         root = os.path.join(self.tmp, 'runs-%d' % len(os.listdir(self.tmp)))
         if backend == 'strace':
@@ -60,7 +60,8 @@ class Base(unittest.TestCase):
         # Output goes to files: a background job holds a pipe open after the command ends.
         with open(os.path.join(self.tmp, 'out'), 'w+') as o, open(os.path.join(self.tmp, 'err'), 'w+') as e:
             start = time.time()
-            p = subprocess.run(argv, input=stdin, stdout=o, stderr=e, text=True, timeout=timeout, env=env(**extra))
+            p = subprocess.run(argv, input=stdin, stdout=o, stderr=o if merged else e, text=True,
+                               timeout=timeout, env=env(**extra))
             seconds = time.time() - start
             o.seek(0); e.seek(0)
             p.stdout, p.stderr = o.read(), e.read()
@@ -82,14 +83,42 @@ class Capture(Base):
                 self.assertEqual(parts['sort'][0], 'w\nq\n')
                 self.assertEqual(parts['head'][0], 'w\n')
                 self.assertRegex(r.index, r'  2/0 +4/0 +sort -r\n')
-                self.assertIn("Each stage's output was saved to: ", r.err)
+                self.assertRegex(r.err, r"Each program's output \(sort, head\) was saved to /")
 
     def test_failed_stage_named_on_stderr(self):
         for b, sh in self.each():
             with self.subTest(backend=b, shell=os.path.basename(sh)):
                 r = self.run_cmd(b, sh, 'echo a | sh -c "cat; exit 3" | cat')
-                self.assertRegex(r.err, r'\. \d+-sh exited 3\.\n')
+                self.assertRegex(r.err, r' \d+-sh exited 3\.\n')
                 self.assertNotRegex(self.run_cmd(b, sh, 'yes | head -1').err, 'exited')
+
+    def test_line_goes_first_without_earlier_output(self):
+        for b, sh in self.each():
+            with self.subTest(backend=b, shell=os.path.basename(sh)):
+                r = self.run_cmd(b, sh, 'sleep 1 | sh -c "cat; exit 3" | cat; echo done', merged=True)
+                self.assertRegex(r.out, r"^\[bashful\] Each program's output \(sleep, sh, \.\.\.\) is being saved to .*/\ndone\n"
+                                        r"\[bashful\] \d+-sh exited 3\.\n$")
+                r = self.run_cmd(b, sh, 'echo early; sleep 1 | cat', merged=True)
+                self.assertRegex(r.out, r"^early\n\[bashful\] Each program's output \(sleep, cat\) was saved to ")
+
+    def test_long_failure_list_elided(self):
+        for b, sh in self.each():
+            with self.subTest(backend=b, shell=os.path.basename(sh)):
+                r = self.run_cmd(b, sh, 'for i in 1 2 3 4 5; do echo a | grep -q b; done; true | cat')
+                self.assertRegex(r.err, r' \d+-grep exited 1, \d+-grep exited 1, \.\.\. 3 more\.\n')
+
+    def test_long_program_list_elided(self):
+        for b, sh in self.each():
+            with self.subTest(backend=b, shell=os.path.basename(sh)):
+                r = self.run_cmd(b, sh, 'echo a | cat | tr a b | sort | uniq | wc -l')
+                self.assertIn("output (cat, tr, ... 2 more, wc) was saved", r.err)
+
+    def test_late_background_output_still_arrives(self):
+        for b, sh in self.each():
+            with self.subTest(backend=b, shell=os.path.basename(sh)):
+                r = self.run_cmd(b, sh, '(sleep 1; echo late) & echo now | cat')
+                time.sleep(1.5)
+                self.assertEqual(read(os.path.join(self.tmp, 'out')), 'now\nlate\n')
 
     def test_stderr_saved(self):
         for b, sh in self.each():

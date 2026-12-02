@@ -16,12 +16,16 @@ def note(text):
     except Exception:
         pass
 
-tmp =tempfile.mkdtemp(prefix=f'bashful-trace-{os.getpid()}-')
+tmp = tempfile.mkdtemp(prefix=f'bashful-trace-{os.getpid()}-')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from relay import relay
+rl = relay()
+told = False   # the line went first
 
 inherited = {}
-for fd in ('0', '1', '2'):
+for fd, own in (('0', 0), ('1', rl and rl.out or 1), ('2', rl and rl.err or 2)):
     try:
-        inherited[fd] = os.readlink(f'/proc/self/fd/{fd}')
+        inherited[fd] = os.readlink(f'/proc/self/fd/{own}')
     except OSError:
         pass
 
@@ -38,7 +42,9 @@ user_cmd = label or cmd[-1] if len(cmd) > 2 and re.match(r'-\w*c$', cmd[-2]) els
 
 proc = subprocess.Popen(['strace', '-ff', '-q', '-ttt', '-y', '-xx', '-s', str((1 << 30) - 1),
                          '-e', 'trace=execve,write,writev,dup2,dup3,clone,clone3,fork,vfork',
-                         '-o', f'{tmp}/t'] + cmd)
+                         '-o', f'{tmp}/t'] + cmd, stdout=rl and rl.out, stderr=rl and rl.err)
+if rl:
+    rl.started()
 
 HEX = r'(?:\\x[0-9a-f]{2})*'
 str_re = re.compile(rf'"({HEX})"')
@@ -156,6 +162,8 @@ class Tracer:
             self.dir, self.dir_ready = out_dir, True
             for Q in self.parts:
                 self.close(Q)            # reopen under the new path on next write
+            global told
+            told = bool(rl) and rl.first(self.saved(False) + '\n')
         open(f"{self.dir}/{P['base']}.out", 'wb').close()
 
     def close(self, P):
@@ -342,6 +350,15 @@ class Tracer:
             f.write('\n'.join(lines) + '\n')
         os.replace(f'{out_dir}/0-index.txt.tmp', f'{out_dir}/0-index.txt')
 
+    def saved(self, final):
+        names = [os.path.basename((P['argv'] or P['failed'])[0])   # programs, not shell builtins
+                 for P in (self.ordered() if final else self.parts) if not P['root_shell'] and (P['argv'] or P['failed'])]
+        if not final:   # more may come
+            names = names[:2] + ['...']
+        elif len(names) > 4:
+            names = names[:2] + [f'... {len(names) - 3} more', names[-1]]
+        return f"[bashful] Each program's output ({', '.join(names)}) {'was' if final else 'is being'} saved to {out_dir}/"
+
     def finish(self):
         for ps in self.phases.values():
             for P in ps:
@@ -358,8 +375,12 @@ class Tracer:
         self.write_index(final=True)
         failed = [f"{P['base']} exited {P['exit']}" for P in order[:-1]
                   if not P['root_shell'] and P['exit'] not in (None, '0', 'exec', 'detached', 'SIGPIPE')]
-        note(f"[bashful] Each stage's output was saved to: {out_dir}/ (index: 0-index.txt)"
-             + (f". {', '.join(failed)}." if failed else '') + '\n')
+        if len(failed) > 3:
+            failed[2:] = [f'... {len(failed) - 2} more']
+        if not told:
+            note(self.saved(True) + (f". {', '.join(failed)}." if failed else '') + '\n')
+        elif failed:
+            note(f"[bashful] {', '.join(failed)}.\n")
 
 
 tracer = Tracer()
@@ -408,6 +429,12 @@ except Stopped as e:   # Ctrl-C or kill: save what was traced
     except Exception:
         pass
     rc = 128 + stopped
+
+if rl:
+    try:
+        rl.end()   # its output before our line
+    except Exception:
+        pass
 
 if broken is None and not tracer.execs:   # strace never started the shell: safe to run it again
     shutil.rmtree(tmp, ignore_errors=True)

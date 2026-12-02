@@ -13,6 +13,8 @@ here = os.path.dirname(os.path.abspath(__file__))
 wrapper = os.path.join(here, 'shim-wrapper')
 PREFIX = '[bashful] '
 WIN = os.name == 'nt'   # native Python under MSYS: no symlinks, signals or os.execv
+sys.path.insert(0, here)
+from relay import relay
 
 
 def note(msg):
@@ -227,6 +229,17 @@ def write_index(folder, status, final=False):
 
 
 live = False if WIN else None   # out_dir once moved there; False if it can't be
+told = False   # the line went first
+rl = None if WIN else relay()   # Windows: untested
+
+
+def saved(ps, f, final):
+    names = [p[2] for p in ps]
+    if not final:   # more may come
+        names = names[:2] + ['...']
+    elif len(names) > 4:
+        names = names[:2] + ['... %d more' % (len(names) - 3), names[-1]]
+    return PREFIX + "Each program's output (%s) %s saved to %s/" % (', '.join(names), 'was' if final else 'is being', f)
 
 
 def promote():
@@ -242,6 +255,8 @@ def promote():
     os.symlink(out_dir, nl)
     os.replace(nl, run_link)
     live = out_dir
+    global told
+    told = bool(rl) and rl.first(saved(parts(out_dir), out_dir, False) + '\n')
 
 
 def folder():
@@ -278,14 +293,18 @@ def finish(rc):
         code = (read(os.path.join(f, label + '.exit')) or '').strip()
         if code not in ('', '0', '141'):   # 141: SIGPIPE, as in `yes | head`
             failed.append('%s exited %s' % (label, code))
+    if len(failed) > 3:
+        failed[2:] = ['... %d more' % (len(failed) - 2)]
     for label in names.values():
         for ext in ('.meta', '.exit'):
             try:
                 os.remove(os.path.join(f, label + ext))
             except OSError:
                 pass
-    note(PREFIX + "Each stage's output was saved to: %s/ (index: 0-index.txt)%s\n"
-         % (f, '. %s.' % ', '.join(failed) if failed else ''))
+    if not told:
+        note(saved(ps, f, True) + ('. %s.' % ', '.join(failed) if failed else '') + '\n')
+    elif failed:
+        note(PREFIX + '%s.\n' % ', '.join(failed))
 
 
 def safely(fn, *a):
@@ -300,7 +319,10 @@ try:
     for s in (signal.SIGTERM, signal.SIGINT, getattr(signal, 'SIGHUP', signal.SIGTERM)):
         signal.signal(s, on_signal)
     # The child gets default handlers and SIGPIPE (restore_signals) and our fds, as after fork.
-    child = subprocess.Popen(argv, env=env, close_fds=False)
+    child = subprocess.Popen(argv, env=env, close_fds=False,
+                             stdout=rl and rl.out, stderr=rl and rl.err)
+    if rl:
+        rl.started()
     try:
         while child.poll() is None:
             if live is None and len(parts(staged)) >= 2:
@@ -319,6 +341,8 @@ try:
     rc = child.returncode if child.returncode >= 0 else 128 - child.returncode
     if WIN and rc > 255:   # MSYS reports death by signal N as N << 8
         rc = 128 + (rc >> 8)
+    if rl:
+        safely(rl.end)   # its output before our line
     safely(finish, rc)
 finally:
     shutil.rmtree(tmp, ignore_errors=True)

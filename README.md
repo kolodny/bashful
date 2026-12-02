@@ -4,11 +4,15 @@ Saves what each stage of an agent's pipeline wrote, so `build | grep error | hea
 still leaves you the full build output, not just the lines that made it
 through. Also covers each command in `a && b`, subshells and `$(...)`. When a
 command starts a second process, stderr gets one line when it ends, naming the
-folder and any stage before the last that exited nonzero:
+folder and any program before the last that exited nonzero:
 
 ```
-[bashful] Each stage's output was saved to: /tmp/claude-1000/<project>/<session>/bashful/<run>/ (index: 0-index.txt). 2-grep exited 1.
+[bashful] Each program's output (make, grep, ... 3 more, head) was saved to /tmp/claude-1000/<project>/<session>/bashful/<run>/. 2-grep exited 1.
 ```
+
+If nothing was written yet when the second process starts, the folder line
+goes first instead, and only failed programs are named at the end. For this,
+output passes through bashful, except on a terminal.
 
 `0-index.txt` lists each part with its exit code, line and byte counts and command (with
 strace, also where stdin, stdout and stderr pointed). Each part's output is in
