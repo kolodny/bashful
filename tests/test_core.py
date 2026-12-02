@@ -12,6 +12,8 @@ STRACE = sys.platform.startswith('linux') and subprocess.call(
     ['strace', '-f', '-o', os.devnull, 'true'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0 \
     if shutil.which('strace') else False
 BACKENDS = (['strace'] if STRACE else []) + ['shims']
+WIN = os.name == 'nt'
+unix_only = unittest.skipIf(WIN, 'needs a POSIX feature of Python or runs core/run directly')
 
 
 def read(path):
@@ -70,6 +72,15 @@ class Base(unittest.TestCase):
             p.stdout, p.stderr = o.read(), e.read()
         return Run(os.path.dirname(out_dir) if backend == 'shims' else out_dir, p, seconds)
 
+    def pause(self):
+        """A shell-only wait (no program, so no part) past the relay's hold of early output."""
+        if WIN:   # no relay, nothing waits
+            return ':'
+        f = os.path.join(self.tmp, 'pause')
+        if not os.path.exists(f):
+            os.mkfifo(f)
+        return 'read -t 1 x <> %s' % f
+
     def each(self):
         return [(b, sh) for b in BACKENDS for sh in SHELLS]
 
@@ -86,7 +97,7 @@ class Capture(Base):
                 self.assertEqual(parts['sort'][0], 'w\nq\n')
                 self.assertEqual(parts['head'][0], 'w\n')
                 self.assertRegex(r.index, r'  2/0 +4/0 +sort -r\n')
-                self.assertRegex(r.err, r"Each program's output \(sort, head(, \.\.\.)?\) (was|is being) saved to /")
+                self.assertRegex(r.err, r"Each program's output \(sort, head(, \.\.\.)?\) (was|is being) saved to ")
 
     def test_failed_stage_named_on_stderr(self):
         for b, sh in self.each():
@@ -95,13 +106,16 @@ class Capture(Base):
                 self.assertRegex(r.err, r' \d+-sh exited 3\.\n')
                 self.assertNotRegex(self.run_cmd(b, sh, 'yes | head -1').err, 'exited')
 
+    @unittest.skipIf(WIN, 'no relay on Windows: the line always comes last')
     def test_line_goes_first_without_earlier_output(self):
         for b, sh in self.each():
             with self.subTest(backend=b, shell=os.path.basename(sh)):
                 r = self.run_cmd(b, sh, 'sleep 1 | sh -c "cat; exit 3" | cat; echo done', merged=True)
                 self.assertRegex(r.out, r"^\[bashful\] Each program's output \(sleep, sh, \.\.\.\) is being saved to .*/\ndone\n"
                                         r"\[bashful\] \d+-sh exited 3\.\n$")
-                r = self.run_cmd(b, sh, 'echo early; sleep 1 | cat', merged=True)
+                r = self.run_cmd(b, sh, 'echo early; sleep 1 | cat', merged=True)   # early output waits for the line
+                self.assertRegex(r.out, r"^\[bashful\] Each program's output \(sleep, cat, \.\.\.\) is being saved to .*/\nearly\n$")
+                r = self.run_cmd(b, sh, 'echo early; %s; sleep 1 | cat' % self.pause(), merged=True)
                 self.assertRegex(r.out, r"^early\n\[bashful\] Each program's output \(sleep, cat\) was saved to ")
 
     def test_long_failure_list_elided(self):
@@ -113,7 +127,7 @@ class Capture(Base):
     def test_long_program_list_elided(self):
         for b, sh in self.each():
             with self.subTest(backend=b, shell=os.path.basename(sh)):
-                r = self.run_cmd(b, sh, 'echo first; echo a | cat | tr a b | sort | uniq | wc -l')   # line at the end
+                r = self.run_cmd(b, sh, 'echo first; %s; echo a | cat | tr a b | sort | uniq | wc -l' % self.pause())
                 self.assertIn("output (cat, tr, ... 2 more, wc) was saved", r.err)
 
     def test_late_background_output_still_arrives(self):
@@ -165,6 +179,7 @@ class Capture(Base):
 
 class Limit(Base):
     """One run can't fill the disk: the 1 GB sweep only runs when the next run starts."""
+    @unittest.skipIf(WIN, 'Windows keeps the first 1 GB, no tail')
     def test_head_tail_and_run_limit(self):
         core = os.path.join(self.tmp, 'core')   # a copy with 100 KB head and tail, 250 KB per run
         shutil.copytree(CORE, core)
@@ -231,6 +246,7 @@ class Exits(Base):
                 self.assertEqual(r.out, 'now\n')
                 self.assertLess(r.seconds, 2.5)
 
+    @unix_only
     def test_interrupt(self):
         for b, sh in self.each():
             with self.subTest(backend=b, shell=os.path.basename(sh)):
@@ -246,6 +262,7 @@ class Exits(Base):
                 self.assertIn('0-index.txt', names)
 
 
+@unix_only
 class Untraced(Base):
     def run_plain(self, cmd, **extra):
         root = os.path.join(self.tmp, 'runs')
@@ -266,6 +283,7 @@ class Untraced(Base):
         self.assertEqual((p.returncode, p.stdout, saved), (4, 'a\n', False))
 
 
+@unix_only
 class Sweep(Base):
     def test_oldest_finished_runs_deleted_past_1gb(self):
         root = os.path.join(self.tmp, 'runs')

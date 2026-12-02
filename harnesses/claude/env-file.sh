@@ -15,19 +15,22 @@ if [ -n "${BASHFUL_ACTIVE-}" ]; then
       [ "$__bashful_at" = "$$" ] && __bashful_at= || __bashful_at=$__bashful_at.
       (
         id=$__bashful_at$(exec /bin/sh -c 'echo $PPID')
-        fifo=$BASHFUL_SHIM_FIFOS/$id run=$BASHFUL_SHIM_RUN/$id
-        "$BASHFUL_SHIM_MKFIFO" "$fifo.o" "$fifo.e" 2>/dev/null || { "__bashful_orig_$@"; exit; }
+        fifo=$BASHFUL_SHIM_FIFOS/$id run=$BASHFUL_SHIM_RUN/$id save=$run
+        if [ -n "${BASHFUL_SHIM_BELL-}" ]; then   # as in shim-wrapper
+          save=$fifo
+          "$BASHFUL_SHIM_MKFIFO" "$fifo.out" "$fifo.err" 2>/dev/null || { "__bashful_orig_$@"; exit; }
+        fi
         { printf '%s\n' "$1"; for a in "${@:2}"; do printf '%s\0' "$a"; done; } 2>/dev/null > "$run.meta"
-        "$BASHFUL_SHIM_TEE" -a "$run.out" < "$fifo.o" 2>/dev/null &
-        "$BASHFUL_SHIM_TEE" -a "$run.err" < "$fifo.e" >&2 2>/dev/null &
+        [ -n "${BASHFUL_SHIM_BELL-}" ] && { printf '%s\n' "$id"; } 2>/dev/null > "$BASHFUL_SHIM_BELL"
         # Their fallback, e.g. `command grep`, would otherwise be saved a second time.
         export BASHFUL_SHIM_FIFOS=
-        "__bashful_orig_$@" > "$fifo.o" 2> "$fifo.e"
-        rc=$?
-        wait
-        printf '%s\n' "$rc" 2>/dev/null > "$run.exit"
-        "$BASHFUL_SHIM_RM" -f "$fifo.o" "$fifo.e"
-        exit "$rc"
+        { { { "__bashful_orig_$@" 9>&-; printf '%s\n' "$?" 2>/dev/null > "$run.exit"; } |
+            { trap '' INT; exec "$BASHFUL_SHIM_TEE" -a "$save.out" 2>/dev/null 9>&-; }; } 2>&1 >&9 9>&- |
+          { trap '' INT; exec "$BASHFUL_SHIM_TEE" -a "$save.err" >&2 2>/dev/null 9>&-; }; } 9>&1
+        rc=
+        { read -r rc < "$run.exit"; } 2>/dev/null
+        "$BASHFUL_SHIM_RM" -f "$fifo.out" "$fifo.err"
+        exit "${rc:-1}"
       )
     }
     # Claude's run it with ARGV0= (zsh) or exec -a.

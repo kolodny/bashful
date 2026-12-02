@@ -1,12 +1,17 @@
 #!/bin/sh
 # Usage: run-claude <shell> -c <script>
-# Saves runs in Claude's session temp folder (found by glob, which zsh's
-# startup can't do safely, hence a separate sh).
+# Saves runs in Claude's session temp folder: BASHFUL_ROOT from session-start.sh,
+# else found by glob (older Claude), which zsh's startup can't do safely, hence a separate sh.
 self=$(readlink -f "$0")
-root=""
-[ -n "$CLAUDE_CODE_SESSION_ID" ] && for d in "${CLAUDE_CODE_TMPDIR:-/tmp}"/claude*/*/"$CLAUDE_CODE_SESSION_ID"; do
-  [ -d "$d" ] && root="$d/bashful" && break
-done
+root=${BASHFUL_ROOT-}
+case $root in */"$CLAUDE_CODE_SESSION_ID"/bashful) ;; *) root= ;; esac   # e.g. inherited by a nested claude
+if [ -z "$root" ] && [ -n "$CLAUDE_CODE_SESSION_ID" ]; then
+  base=${CLAUDE_CODE_TMPDIR:-/tmp}
+  [ -z "$CLAUDE_CODE_TMPDIR" ] && [ "$(uname -s)" = Linux ] && base=${TMPDIR:-/tmp}   # Claude uses os.tmpdir() there
+  for d in "$base"/claude*/*/"$CLAUDE_CODE_SESSION_ID"; do
+    [ -d "$d" ] && root="$d/bashful" && break
+  done
+fi
 # The model's command is the first eval in Claude's script.
 label=$(python3 -I -c '
 import re, shlex, sys

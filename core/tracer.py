@@ -21,7 +21,7 @@ try:
 except OSError as e:   # e.g. disk full
     if os.environ.get('BASHFUL_DEBUG'):
         note(f'[bashful] not tracing: {e}\n')
-    os.execv(cmd[0], cmd)
+    os.execvp(cmd[0], cmd)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from relay import relay
 import saver
@@ -91,6 +91,7 @@ class Tracer:
         self.dir = os.path.join(tmp, 'staged')   # moved to out_dir once there are two parts
         os.makedirs(self.dir)
         self.dir_ready = False
+        self.asked = False      # the live line was tried
         self.dirty = False
         self.run = saver.Run()
 
@@ -183,9 +184,12 @@ class Tracer:
             self.dir, self.dir_ready = out_dir, True
             for Q in self.parts:
                 self.close(Q)            # reopen under the new path on next write
+        open(f"{self.dir}/{P['base']}.out", 'wb').close()
+        programs = [Q for Q in self.parts if not Q['root_shell'] and (Q['argv'] or Q['failed'])]
+        if self.dir_ready and not self.asked and len(programs) >= 2:   # the line names two programs
+            self.asked = True
             global told
             told = bool(rl) and rl.first(self.saved(False) + '\n')
-        open(f"{self.dir}/{P['base']}.out", 'wb').close()
 
     def close(self, P):
         for s in P['streams'].values():
@@ -399,9 +403,10 @@ class Tracer:
                   if not P['root_shell'] and P['exit'] not in (None, '0', 'exec', 'detached', 'SIGPIPE')]
         if len(failed) > 3:
             failed[2:] = [f'... {len(failed) - 2} more']
-        if not told:
-            note(self.saved(True) + (f". {', '.join(failed)}." if failed else '') + '\n')
-        elif failed:
+        line = self.saved(True) + (f". {', '.join(failed)}." if failed else '') + '\n'
+        if not told and not (rl and rl.first(line)):   # first: before held output
+            note(line)
+        elif told and failed:
             note(f"[bashful] {', '.join(failed)}.\n")
 
 
@@ -454,7 +459,7 @@ except Stopped as e:   # Ctrl-C or kill: save what was traced
 
 if rl:
     try:
-        rl.end()   # its output before our line
+        rl.stop()
     except Exception:
         pass
 
@@ -464,6 +469,8 @@ if broken is None and not tracer.execs:   # strace never started the shell: safe
         sys.exit(rc)
     if os.environ.get('BASHFUL_DEBUG'):
         note(f'[bashful] strace failed (exit {rc}), using PATH shims\n')
+    if rl:
+        rl.release_and_handoff()
     os.execv(sys.executable, [sys.executable, '-I', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'shimrun.py'), out_dir, label] + cmd)
 
 if detached:
@@ -473,6 +480,8 @@ if detached:
                 P['exit'], P['alive'] = 'detached', False
 try:
     safely(tracer.finish)
+    if rl:
+        rl.release_and_handoff()
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
     os._exit(rc)

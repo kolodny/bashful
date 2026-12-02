@@ -10,9 +10,10 @@ folder and any program before the last that exited nonzero:
 [bashful] Each program's output (make, grep, ... 3 more, head) was saved to /tmp/claude-1000/<project>/<session>/bashful/<run>/. 2-grep exited 1.
 ```
 
-If nothing was written yet when the second process starts, the folder line
-goes first instead, and only failed programs are named at the end. For this,
-output passes through bashful, except on a terminal.
+If a second program starts before anything was written, the folder line goes
+first instead, and only failed programs are named at the end. For this, output
+passes through bashful, except on a terminal, and its first half second waits
+for the line.
 
 `0-index.txt` lists each part with its exit code, line and byte counts and command (with
 strace, also where stdin, stdout and stderr pointed). Each part's output is in

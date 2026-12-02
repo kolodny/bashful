@@ -32,8 +32,11 @@ def untraced(reason):
     if WIN:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         os._exit(subprocess.call(cmd))
-    os.execv(cmd[0], cmd)
+    os.execvp(cmd[0], cmd)
 
+
+if hasattr(os, 'uname') and os.uname().sysname.startswith('MSYS'):
+    untraced('MSYS2 Python: its fifos can leave background jobs hanging')   # Git Bash with Windows Python works
 
 tools = {}
 for t in ('tee', 'mkfifo', 'rm'):
@@ -100,7 +103,10 @@ def shim_dir():
                 if WIN:   # symlinks need admin; NTFS allows 1023 hardlinks per file
                     shutil.copyfile(wrapper, os.path.join(build, n))
                 else:
-                    os.symlink(wrapper, os.path.join(build, n))
+                    try:
+                        os.symlink(wrapper, os.path.join(build, n))
+                    except FileExistsError:   # Cygwin: hostname and HOSTNAME.EXE on a case-insensitive disk
+                        pass
     try:
         os.rename(build, final)
     except OSError:                       # another run built it first
@@ -113,20 +119,16 @@ try:
     shims = shim_dir()
     tmp = tempfile.mkdtemp(prefix='bashful-run-%d-' % os.getpid())
     fifos = os.path.join(tmp, 'fifos')
-    staged = os.path.join(tmp, 'staged')
-    run_link = os.path.join(tmp, 'run')
+    staged = os.path.join(tmp, 'staged')   # moved to out_dir at the end
     os.mkdir(fifos)
     os.mkdir(staged)
-    if WIN:   # no symlink to switch, so output stays staged until the end
-        run_link = staged
-    else:
-        os.symlink(staged, run_link)
+    if not WIN:
         os.mkfifo(os.path.join(fifos, 'bell'))
         bell = os.open(os.path.join(fifos, 'bell'), os.O_RDWR | os.O_NONBLOCK)   # RDWR: never EOF
 except Exception as e:   # e.g. disk full
     untraced('could not set up: %s' % e)
 
-sh_paths = [shims, run_link, fifos, tools['tee'], tools['mkfifo'], tools['rm']]
+sh_paths = [shims, staged, fifos, tools['tee'], tools['mkfifo'], tools['rm']]
 if WIN:
     sh_paths = subprocess.check_output(['cygpath', '-u'] + sh_paths, universal_newlines=True).splitlines()
 env = dict(os.environ)
@@ -214,18 +216,18 @@ def table(folder, final=False):
         base = os.path.join(folder, pid)
         ex = read(base + '.exit')
         ex = ex.strip() if ex else ('?' if final else 'running')
-        c = [count(pid, e) for e in ('out', 'err')]
+        c = [count(folder, pid, e) for e in ('out', 'err')]
         rows.append((label, ex, '%d/%d' % (c[0][0], c[1][0]), '%d/%d' % (c[0][1], c[1][1]), show([name] + args)))
     w = [max(len(r[c]) for r in rows) for c in range(len(rows[0]) - 1)]
     return ''.join('  ' + '  '.join(c.ljust(n) for c, n in zip(r, w)) + '  ' + r[-1] + '\n' for r in rows)
 
 
-def count(name, ext):
+def count(folder, name, ext):
     """(lines, bytes) written to name's stdout or stderr."""
     s = streams.get((name, ext))
     if s:
         return s.lines, s.total
-    p = os.path.join(folder(), '%s.%s' % (name, ext))
+    p = os.path.join(folder, '%s.%s' % (name, ext))
     return lines(p), size(p)
 
 
@@ -259,12 +261,12 @@ def write_index(folder, status, final=False):
         body += '\n' + saver.NOTE + '\n'
     p = os.path.join(folder, '0-index.txt')
     t = p + '.tmp'
-    with open(t, 'w') as f:
+    with open(t, 'w', newline='\n') as f:   # not CRLF on Windows
         f.write(body)
     os.replace(t, p)
 
 
-live = False if WIN else None   # out_dir once moved there; False if it can't be
+live = False if WIN else None   # out_dir once linked there; False if it can't be
 told = False   # the line went first
 rl = None if WIN else relay()   # Windows: untested
 
@@ -279,19 +281,16 @@ def saved(ps, f, final):
 
 
 def promote():
-    """Move the staged folder to out_dir once there are two parts (one isn't worth a folder)."""
-    global live
+    """Show the run at out_dir once there are two parts (one isn't worth a folder). A symlink:
+    moving the folder would lose what a wrapper writes during the move."""
+    global live, told
     os.makedirs(os.path.dirname(out_dir), exist_ok=True)
     try:
-        os.rename(staged, out_dir)
+        os.symlink(staged, out_dir)
     except OSError:
         live = False
         return
-    nl = run_link + '.new'
-    os.symlink(out_dir, nl)
-    os.replace(nl, run_link)
     live = out_dir
-    global told
     told = bool(rl) and rl.first(saved(parts(out_dir), out_dir, False) + '\n')
 
 
@@ -306,13 +305,14 @@ def finish(rc):
     ps = parts(f)
     if len(ps) < 2:
         return
-    if not live:   # ended before a poll saw two parts, another filesystem, or Windows
-        os.makedirs(os.path.dirname(out_dir), exist_ok=True)
-        try:
-            os.rename(staged, out_dir)
-        except OSError:
-            shutil.copytree(staged, out_dir)
-        f = out_dir
+    if live:
+        os.remove(out_dir)   # the symlink
+    os.makedirs(os.path.dirname(out_dir), exist_ok=True)
+    try:
+        os.rename(staged, out_dir)
+    except OSError:   # another filesystem
+        shutil.copytree(staged, out_dir)
+    f = out_dir
     names = {}
     for k, (pid, _, name, _) in enumerate(ps, 1):
         names[pid] = '%d-%s' % (k, name)
@@ -342,9 +342,10 @@ def finish(rc):
                 os.remove(os.path.join(f, label + ext))
             except OSError:
                 pass
-    if not told:
-        note(saved(ps, f, True) + ('. %s.' % ', '.join(failed) if failed else '') + '\n')
-    elif failed:
+    line = saved(ps, f, True) + ('. %s.' % ', '.join(failed) if failed else '') + '\n'
+    if not told and not (rl and rl.first(line)):   # first: before held output
+        note(line)
+    elif told and failed:
         note(PREFIX + '%s.\n' % ', '.join(failed))
 
 
@@ -386,7 +387,7 @@ def ended(pid):
     if os.path.exists(os.path.join(folder(), pid + '.exit')):
         return True
     try:
-        os.kill(int(pid), 0)
+        os.kill(int(pid.rsplit('.', 1)[-1]), 0)   # env-file.sh's ids are <stage pid>.<pid>
     except ProcessLookupError:
         return True
     except OSError:
@@ -443,6 +444,9 @@ def close_bell():
 
 def handoff():
     """Background jobs' tees keep writing: a child reads their fifos (not saved) and the relay until they end."""
+    if rl:
+        with rl.lock:
+            rl.release()   # held output, after our line
     if not pipes:
         if rl:
             rl.handoff()
@@ -480,13 +484,18 @@ try:
     if rl:
         rl.started()
     try:
-        last = 0
+        last = time.time()   # the first check: after the bell had a chance
+        due = None   # when to move the folder: soon after a second program starts
         while child.poll() is None:
             if WIN:
                 time.sleep(0.2)
                 safely(cap, folder())
-            elif pump(0.05) and live is None and len(parts(staged)) >= 2:
-                safely(promote)   # the line goes first if nothing was written yet
+            elif pump(0.01 if due else 0.05) and live is None and due is None and len(parts(staged)) >= 2:
+                due = time.time() + 0.1   # the rest of a pipeline starts too, for the line's names
+            if due and time.time() >= due:
+                due = None
+                if live is None:
+                    safely(promote)
             if time.time() - last < 0.2:
                 continue
             last = time.time()
@@ -508,7 +517,7 @@ try:
     if not WIN:
         safely(close_bell)
     if rl:
-        safely(rl.stop)   # its output before our line
+        safely(rl.stop)
     safely(finish, rc)
     if not WIN:
         safely(handoff)

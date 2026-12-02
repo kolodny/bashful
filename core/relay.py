@@ -1,8 +1,11 @@
 """The command's stdout and stderr go through pipes copied to ours, so the
-summary line can go first when nothing was written yet. Not used on a
-terminal: programs there need to see one.
+summary line can go first when nothing was written yet. Output of the first
+HOLD seconds waits, so the line can still go first. Not used on a terminal:
+programs there need to see one.
 """
-import os, select, signal, threading
+import os, select, signal, threading, time
+
+HOLD = 0.5   # released at once when the command ends
 
 
 class Relay:
@@ -13,6 +16,8 @@ class Relay:
         self.out, self.err = out[1], err[1]
         self.open = {out[0]: 1, err[0]: 2}
         self.sent = False
+        self.held = []          # [(fd, data)] written during the first HOLD seconds
+        self.hold_until = None
         self.stopping = False
         self.lock = threading.Lock()
         self.thread = threading.Thread(target=self.copy, daemon=True)
@@ -21,26 +26,50 @@ class Relay:
         """Call once the command holds the write ends."""
         for fd in {self.out, self.err}:
             os.close(fd)
+        self.hold_until = time.time() + HOLD
         self.thread.start()
 
     def copy(self, stop=True):
+        """Until the pipes close, or with stop until stop(); then the caller releases what's held."""
         while self.open:
             ready = select.select(list(self.open), [], [], 0.05)[0]
+            if self.held and time.time() >= self.hold_until:
+                with self.lock:
+                    self.release()
             if not ready and stop and self.stopping:
                 return
             for fd in ready:
-                data = os.read(fd, 1 << 16)
-                with self.lock:
-                    try:
-                        if data:
-                            self.sent = True
-                            while data:
-                                data = data[os.write(self.open[fd], data):]
-                            continue
-                    except OSError:   # our reader is gone: let the writers get SIGPIPE, as without us
-                        pass
-                    os.close(fd)
-                    del self.open[fd]
+                self.forward(fd)
+
+    def release(self):
+        """Write the held output (with the lock held)."""
+        if self.held:
+            self.sent = True
+        for to, data in self.held:
+            try:
+                while data:
+                    data = data[os.write(to, data):]
+            except OSError:
+                pass
+        self.held = []
+
+    def forward(self, fd):
+        data = os.read(fd, 1 << 16)
+        with self.lock:
+            try:
+                if data and not self.sent and time.time() < self.hold_until:
+                    self.held.append((self.open[fd], data))
+                    return
+                if data:
+                    self.release()
+                    self.sent = True
+                    while data:
+                        data = data[os.write(self.open[fd], data):]
+                    return
+            except OSError:   # our reader is gone: let the writers get SIGPIPE, as without us
+                pass
+            os.close(fd)
+            del self.open[fd]
 
     def first(self, text):
         """Write text to stderr if nothing else was written yet."""
@@ -52,6 +81,7 @@ class Relay:
                 os.write(2, text.encode())
             except OSError:
                 pass
+            self.release()
             return True
 
     def stop(self):
@@ -65,12 +95,13 @@ class Relay:
             for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
                 signal.signal(s, signal.SIG_DFL)
             self.copy(stop=False)
+            self.release()
             os._exit(0)
 
-    def end(self):
-        self.stop()
+    def release_and_handoff(self):
+        with self.lock:
+            self.release()   # held output, after the line
         self.handoff()
-
 
 def relay():
     try:
