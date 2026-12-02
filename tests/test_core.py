@@ -33,14 +33,17 @@ class Run:
         self.index = read(os.path.join(self.dir, '0-index.txt')) if self.dir else ''
 
     def parts(self):
-        """{program name: (stdout, stderr)} of each saved part."""
-        found = {}
+        """{program name: (stdout, stderr)} of each saved part; names of two parts are left out
+        (read those by part name)."""
+        found, twice = {}, set()
         for f in sorted(os.listdir(self.dir)):
             m = re.match(r'\d+-(.+)\.out$', f)
             if m:
+                if m.group(1) in found:
+                    twice.add(m.group(1))
                 err = os.path.join(self.dir, f[:-4] + '.err')
                 found[m.group(1)] = (read(os.path.join(self.dir, f)), read(err) if os.path.exists(err) else '')
-        return found
+        return {k: v for k, v in found.items() if k not in twice}
 
 
 class Base(unittest.TestCase):
@@ -48,15 +51,15 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix='bashful-test-')
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
-    def run_cmd(self, backend, shell, cmd, label='', stdin=None, timeout=30, merged=False, **extra):
+    def run_cmd(self, backend, shell, cmd, label='', stdin=None, timeout=30, merged=False, core=CORE, **extra):
         """Runs cmd the way a harness would; returns what was saved."""
         root = os.path.join(self.tmp, 'runs-%d' % len(os.listdir(self.tmp)))
         if backend == 'strace':
-            argv = [os.path.join(CORE, 'run'), root] + (['--label', label] if label else []) + [shell, '-c', cmd]
+            argv = [os.path.join(core, 'run'), root] + (['--label', label] if label else []) + [shell, '-c', cmd]
             out_dir = root
         else:
             out_dir = os.path.join(root, 'run')
-            argv = [sys.executable, '-I', os.path.join(CORE, 'shimrun.py'), out_dir, label, shell, '-c', cmd]
+            argv = [sys.executable, '-I', os.path.join(core, 'shimrun.py'), out_dir, label, shell, '-c', cmd]
         # Output goes to files: a background job holds a pipe open after the command ends.
         with open(os.path.join(self.tmp, 'out'), 'w+') as o, open(os.path.join(self.tmp, 'err'), 'w+') as e:
             start = time.time()
@@ -83,7 +86,7 @@ class Capture(Base):
                 self.assertEqual(parts['sort'][0], 'w\nq\n')
                 self.assertEqual(parts['head'][0], 'w\n')
                 self.assertRegex(r.index, r'  2/0 +4/0 +sort -r\n')
-                self.assertRegex(r.err, r"Each program's output \(sort, head\) was saved to /")
+                self.assertRegex(r.err, r"Each program's output \(sort, head(, \.\.\.)?\) (was|is being) saved to /")
 
     def test_failed_stage_named_on_stderr(self):
         for b, sh in self.each():
@@ -110,15 +113,21 @@ class Capture(Base):
     def test_long_program_list_elided(self):
         for b, sh in self.each():
             with self.subTest(backend=b, shell=os.path.basename(sh)):
-                r = self.run_cmd(b, sh, 'echo a | cat | tr a b | sort | uniq | wc -l')
+                r = self.run_cmd(b, sh, 'echo first; echo a | cat | tr a b | sort | uniq | wc -l')   # line at the end
                 self.assertIn("output (cat, tr, ... 2 more, wc) was saved", r.err)
 
     def test_late_background_output_still_arrives(self):
         for b, sh in self.each():
             with self.subTest(backend=b, shell=os.path.basename(sh)):
-                r = self.run_cmd(b, sh, '(sleep 1; echo late) & echo now | cat')
-                time.sleep(1.5)
+                r = self.run_cmd(b, sh, '(sleep 1; echo late) | cat & echo now | cat')
+                for _ in range(50):
+                    if 'late' in read(os.path.join(self.tmp, 'out')):
+                        break
+                    time.sleep(0.2)
                 self.assertEqual(read(os.path.join(self.tmp, 'out')), 'now\nlate\n')
+                time.sleep(0.5)   # the copier cuts saved files every 0.2 s
+                saved = ''.join(read(os.path.join(r.dir, f)) for f in os.listdir(r.dir) if f != '0-index.txt')
+                self.assertNotIn('late', saved)   # written after the command ended
 
     def test_stderr_saved(self):
         for b, sh in self.each():
@@ -152,6 +161,33 @@ class Capture(Base):
             with self.subTest(backend=b, shell=os.path.basename(sh)):
                 r = self.run_cmd(b, sh, 'echo a')
                 self.assertEqual((r.rc, r.out, r.dir), (0, 'a\n', None))
+
+
+class Limit(Base):
+    """One run can't fill the disk: the 1 GB sweep only runs when the next run starts."""
+    def test_head_tail_and_run_limit(self):
+        core = os.path.join(self.tmp, 'core')   # a copy with 100 KB head and tail, 250 KB per run
+        shutil.copytree(CORE, core)
+        p = os.path.join(core, 'saver.py')
+        text = read(p)
+        for old, new in (('\nLIMIT = 1 << 30', '\nLIMIT = 250000'), ('\nHEAD = TAIL = 100 << 20', '\nHEAD = TAIL = 100000')):
+            self.assertIn(old, text)
+            text = text.replace(old, new)
+        with open(p, 'w') as o:
+            o.write(text)
+        full = ''.join('%d\n' % i for i in range(1, 1000000))
+        for b, sh in self.each():
+            with self.subTest(backend=b, shell=os.path.basename(sh)):
+                r = self.run_cmd(b, sh, 'seq 999999 | wc -l', core=core)
+                self.assertEqual(int(r.out), 999999)
+                self.assertEqual(read(os.path.join(r.dir, '1-seq.out')), full[:100000])
+                self.assertEqual(read(os.path.join(r.dir, '1-seq.tail.out')), full[-100000:])
+                self.assertIn('Some output was not saved', r.index)
+                self.assertRegex(r.index, r' 999999/0 +%d/0 +seq 999999\n' % len(full))
+                r = self.run_cmd(b, sh, 'seq 999999 | cat | wc -l', core=core)
+                self.assertEqual(int(r.out), 999999)   # the command still got everything
+                saved = sum(os.path.getsize(os.path.join(r.dir, f)) for f in os.listdir(r.dir) if f != '0-index.txt')
+                self.assertEqual(saved, 250000)
 
 
 class Wrapper(Base):

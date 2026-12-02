@@ -4,7 +4,7 @@ Runs the shell under strace and keeps <output dir> up to date: one part per
 process (split at exec) with its argv, where fds 0-2 pointed, what it wrote to
 stdout and stderr, and its exit.
 """
-import glob, os, re, shlex, shutil, signal, subprocess, sys, tempfile, time
+import ctypes, glob, os, re, shlex, shutil, signal, subprocess, sys, tempfile, time
 
 out_dir, label = sys.argv[1], sys.argv[2]
 cmd = sys.argv[3:]
@@ -16,9 +16,15 @@ def note(text):
     except Exception:
         pass
 
-tmp = tempfile.mkdtemp(prefix=f'bashful-trace-{os.getpid()}-')
+try:
+    tmp = tempfile.mkdtemp(prefix=f'bashful-trace-{os.getpid()}-')
+except OSError as e:   # e.g. disk full
+    if os.environ.get('BASHFUL_DEBUG'):
+        note(f'[bashful] not tracing: {e}\n')
+    os.execv(cmd[0], cmd)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from relay import relay
+import saver
 rl = relay()
 told = False   # the line went first
 
@@ -56,6 +62,17 @@ exit_re = re.compile(r'^\+\+\+ (?:exited with (\d+)|killed by (SIG\w+))')
 hexd = lambda h: bytes.fromhex(h.replace('\\x', ''))
 hexs = lambda h: hexd(h).decode(errors='replace')
 shell = os.path.basename(cmd[0])
+try:
+    fallocate = ctypes.CDLL(None, use_errno=True).fallocate64
+    fallocate.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_longlong, ctypes.c_longlong]
+except (OSError, AttributeError):
+    fallocate = None
+
+
+def free(f):
+    """strace's log holds a hex copy of everything written: free what was read."""
+    if fallocate:
+        fallocate(f.fileno(), 3, 0, f.tell())   # FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE
 
 
 class Tracer:
@@ -75,27 +92,31 @@ class Tracer:
         os.makedirs(self.dir)
         self.dir_ready = False
         self.dirty = False
+        self.run = saver.Run()
 
     def poll(self):
         for path in glob.glob(f'{tmp}/t.*'):
             pid = int(path.rsplit('.', 1)[1])
             if pid not in self.readers:
-                self.readers[pid] = [open(path, 'rb'), b'', False]   # file, partial line, done
+                self.readers[pid] = [open(path, 'r+b'), b'', False]   # file, partial line, done
         if self.root is None and self.readers:
             self.root = self.find_root()
             self.known[self.root] = (dict(inherited), None, None, None)
         for pid, r in list(self.readers.items()):
             if r[2]:
                 continue
-            chunk = r[0].read()
+            chunk = r[0].read(64 << 20)   # strace can be far ahead
             if not chunk:
                 continue
+            free(r[0])
             r[1] += chunk
             *lines, r[1] = r[1].split(b'\n')
             for raw in lines:
                 line = raw.decode(errors='replace')
                 self.feed(pid, line)
                 if ' +++ exited with ' in line or ' +++ killed by ' in line:
+                    r[0].seek(0, 2)
+                    free(r[0])
                     r[0].close()   # else thousands of processes exhaust our fds
                     r[2] = True
                     break
@@ -128,7 +149,7 @@ class Tracer:
     def new_phase(self, pid, ts, fds, argv=None, prog=None):
         P = {'pid': pid, 'ts': ts, 'argv': argv, 'failed': None, 'fds': dict(fds), 'exit': None,
              'root_shell': False, 'lazy_ts': False, 'prog': os.path.basename(argv[0]) if argv else prog,
-             'n': None, 'base': None, 'nout': 0, 'nerr': 0, 'lout': 0, 'lerr': 0, 'files': {},
+             'n': None, 'base': None, 'nout': 0, 'nerr': 0, 'lout': 0, 'lerr': 0, 'streams': {},
              'alive': True, 'forked': False}
         self.phases.setdefault(pid, []).append(P)
         if argv is not None and not P['root_shell']:
@@ -142,7 +163,7 @@ class Tracer:
 
     def rename(self, P, base):
         self.close(P)
-        for ext in ('out', 'err'):
+        for ext in ('out', 'err', 'tail.out', 'tail.err'):
             old = f"{self.dir}/{P['base']}.{ext}"
             if os.path.exists(old):
                 os.replace(old, f"{self.dir}/{base}.{ext}")
@@ -167,17 +188,15 @@ class Tracer:
         open(f"{self.dir}/{P['base']}.out", 'wb').close()
 
     def close(self, P):
-        for f in P['files'].values():
-            f.close()
-        P['files'] = {}
+        for s in P['streams'].values():
+            s.close()
 
     def append(self, P, stream, data):
         self.materialize(P)
-        f = P['files'].get(stream)
-        if f is None:
-            f = P['files'][stream] = open(f"{self.dir}/{P['base']}.{stream}", 'ab')
-        f.write(data)
-        f.flush()
+        s = P['streams'].get(stream)
+        if s is None:
+            s = P['streams'][stream] = saver.Stream(self.run, lambda: f"{self.dir}/{P['base']}", stream)
+        s.write(data)
         P['n' + stream] += len(data)
         P['l' + stream] += data.count(b'\n')
         self.dirty = True
@@ -346,6 +365,8 @@ class Tracer:
         lines += self.table()
         if any(P['exit'] == 'detached' for P in self.parts):
             lines += ['', '"detached": still running when the command ended; later output isn\'t saved.']
+        if self.run.dropped:
+            lines += ['', saver.NOTE]
         with open(f'{out_dir}/0-index.txt.tmp', 'w') as f:
             f.write('\n'.join(lines) + '\n')
         os.replace(f'{out_dir}/0-index.txt.tmp', f'{out_dir}/0-index.txt')
@@ -362,7 +383,8 @@ class Tracer:
     def finish(self):
         for ps in self.phases.values():
             for P in ps:
-                self.close(P)
+                for s in P['streams'].values():
+                    s.finish()
         if not self.dir_ready:
             return
         # Renumber to index order, in two steps to avoid name clashes.

@@ -16,8 +16,10 @@ output passes through bashful, except on a terminal.
 
 `0-index.txt` lists each part with its exit code, line and byte counts and command (with
 strace, also where stdin, stdout and stderr pointed). Each part's output is in
-`<part>.out` and `<part>.err`, written live. Commands that run a single process
-leave nothing.
+`<part>.out` and `<part>.err`, written live. Past 100 MB, the last 100 MB goes to
+`<part>.tail.out` or `.tail.err`; until the command ends, a full tail file is
+written in a loop, so its start is not the oldest output. Commands that run a
+single process leave nothing.
 
 ## Install
 
@@ -48,7 +50,8 @@ BASH_ENV = "/home/you/bashful/harnesses/codex/bash_env"
 ```
 
 Runs are saved in the temp folder: Claude's session folder, `bashful/pi/` and
-`bashful/codex/`. Once a folder passes 1 GB, the oldest runs are deleted.
+`bashful/codex/`. Each run saves at most 1 GB. Once a folder passes 1 GB, the
+oldest runs are deleted.
 
 ## Testing
 

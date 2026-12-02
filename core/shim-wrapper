@@ -19,20 +19,27 @@ depth=${BASHFUL_SHIM_DEPTH:-0}
 BASHFUL_SHIM_DEPTH=$((depth + 1)); export BASHFUL_SHIM_DEPTH
 
 fifo=$BASHFUL_SHIM_FIFOS/$$ run=$BASHFUL_SHIM_RUN/$$
-"$BASHFUL_SHIM_MKFIFO" "$fifo.o" "$fifo.e" 2>/dev/null || exec "$real" "$@"
+# With BASHFUL_SHIM_BELL, tee's copy goes to a fifo that shimrun.py reads once rung; else to the file.
+save=$run
+if [ -n "$BASHFUL_SHIM_BELL" ]; then
+  save=$fifo
+  "$BASHFUL_SHIM_MKFIFO" "$fifo.out" "$fifo.err" 2>/dev/null || exec "$real" "$@"
+fi
 { printf '%s\n' "$name"; for a in "$@"; do printf '%s\0' "$a"; done; } 2>/dev/null > "$run.meta"
-"$BASHFUL_SHIM_TEE" -a "$run.out" < "$fifo.o" 2>/dev/null &
-"$BASHFUL_SHIM_TEE" -a "$run.err" < "$fifo.e" >&2 2>/dev/null &
+[ -n "$BASHFUL_SHIM_BELL" ] && { printf '%s\n' "$$"; } 2>/dev/null > "$BASHFUL_SHIM_BELL"
 
 # Record the exit code even if signalled, then die of the same signal.
 sig=""
 trap 'sig=INT' INT
 trap 'sig=TERM' TERM
 trap 'sig=HUP' HUP
-"$real" "$@" > "$fifo.o" 2> "$fifo.e"
-rc=$?
-wait
-printf '%s\n' "$rc" 2>/dev/null > "$run.exit"
-"$BASHFUL_SHIM_RM" -f "$fifo.o" "$fifo.e"
+# Pipes into tee, not fifos: on macOS a fifo's reader can miss the writer closing and wait forever.
+# tee ignores Ctrl-C, as a background job does, so a program's last output still gets through.
+{ { { trap : INT TERM HUP; "$real" "$@" 9>&-; printf '%s\n' "$?" 2>/dev/null > "$run.exit"; } |
+    { trap '' INT; exec "$BASHFUL_SHIM_TEE" -a "$save.out" 2>/dev/null 9>&-; }; } 2>&1 >&9 9>&- |
+  { trap '' INT; exec "$BASHFUL_SHIM_TEE" -a "$save.err" >&2 2>/dev/null 9>&-; }; } 9>&1
+rc=
+{ read -r rc < "$run.exit"; } 2>/dev/null
+"$BASHFUL_SHIM_RM" -f "$fifo.out" "$fifo.err"
 [ -n "$sig" ] && { trap - "$sig"; kill -s "$sig" $$; }
-exit "$rc"
+exit "${rc:-1}"

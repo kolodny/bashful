@@ -5,7 +5,7 @@ name on PATH to shim-wrapper, which saves each program's output and exit.
 Misses builtins, programs run by path, and folders added to PATH during the
 command.
 """
-import hashlib, os, re, shlex, shutil, signal, stat, subprocess, sys, tempfile, time
+import hashlib, os, re, select, shlex, shutil, signal, stat, subprocess, sys, tempfile, threading, time
 
 out_dir, label = sys.argv[1], sys.argv[2]
 cmd = sys.argv[3:]
@@ -15,6 +15,7 @@ PREFIX = '[bashful] '
 WIN = os.name == 'nt'   # native Python under MSYS: no symlinks, signals or os.execv
 sys.path.insert(0, here)
 from relay import relay
+import saver
 
 
 def note(msg):
@@ -107,21 +108,23 @@ def shim_dir():
     return final
 
 
+bell = None   # read end of the fifo wrappers write their id to
 try:
     shims = shim_dir()
-except Exception as e:
-    untraced('could not set up PATH shims: %s' % e)
-
-tmp = tempfile.mkdtemp(prefix='bashful-run-%d-' % os.getpid())
-fifos = os.path.join(tmp, 'fifos')
-staged = os.path.join(tmp, 'staged')
-run_link = os.path.join(tmp, 'run')
-os.mkdir(fifos)
-os.mkdir(staged)
-if WIN:   # no symlink to switch, so output stays staged until the end
-    run_link = staged
-else:
-    os.symlink(staged, run_link)
+    tmp = tempfile.mkdtemp(prefix='bashful-run-%d-' % os.getpid())
+    fifos = os.path.join(tmp, 'fifos')
+    staged = os.path.join(tmp, 'staged')
+    run_link = os.path.join(tmp, 'run')
+    os.mkdir(fifos)
+    os.mkdir(staged)
+    if WIN:   # no symlink to switch, so output stays staged until the end
+        run_link = staged
+    else:
+        os.symlink(staged, run_link)
+        os.mkfifo(os.path.join(fifos, 'bell'))
+        bell = os.open(os.path.join(fifos, 'bell'), os.O_RDWR | os.O_NONBLOCK)   # RDWR: never EOF
+except Exception as e:   # e.g. disk full
+    untraced('could not set up: %s' % e)
 
 sh_paths = [shims, run_link, fifos, tools['tee'], tools['mkfifo'], tools['rm']]
 if WIN:
@@ -129,6 +132,8 @@ if WIN:
 env = dict(os.environ)
 env.update(zip(['BASHFUL_SHIM_DIR', 'BASHFUL_SHIM_RUN', 'BASHFUL_SHIM_FIFOS', 'BASHFUL_SHIM_TEE',
                 'BASHFUL_SHIM_MKFIFO', 'BASHFUL_SHIM_RM'], sh_paths), BASHFUL_SHIM_DEPTH='0')
+if not WIN:   # native Python can't read MSYS fifos: there tee writes the files
+    env['BASHFUL_SHIM_BELL'] = os.path.join(fifos, 'bell')
 
 script_at = len(cmd) - 1 if len(cmd) > 2 and re.match(r'-\w*c$', cmd[-2]) else None
 user_cmd = label or cmd[-1] if script_at else ' '.join(cmd)
@@ -209,18 +214,49 @@ def table(folder, final=False):
         base = os.path.join(folder, pid)
         ex = read(base + '.exit')
         ex = ex.strip() if ex else ('?' if final else 'running')
-        rows.append((label, ex, '%d/%d' % (lines(base + '.out'), lines(base + '.err')),
-                     '%d/%d' % (size(base + '.out'), size(base + '.err')), show([name] + args)))
+        c = [count(pid, e) for e in ('out', 'err')]
+        rows.append((label, ex, '%d/%d' % (c[0][0], c[1][0]), '%d/%d' % (c[0][1], c[1][1]), show([name] + args)))
     w = [max(len(r[c]) for r in rows) for c in range(len(rows[0]) - 1)]
     return ''.join('  ' + '  '.join(c.ljust(n) for c, n in zip(r, w)) + '  ' + r[-1] + '\n' for r in rows)
 
 
+def count(name, ext):
+    """(lines, bytes) written to name's stdout or stderr."""
+    s = streams.get((name, ext))
+    if s:
+        return s.lines, s.total
+    p = os.path.join(folder(), '%s.%s' % (name, ext))
+    return lines(p), size(p)
+
+
 GAPS = 'no strace: builtins, programs run by path and PATH additions are not listed\n'
+frozen = None     # {file: size} once the run passed saver.LIMIT
+
+
+def cap(folder):
+    """Windows: past the limit, cut each file back to its size then; tee can't be told to stop."""
+    global frozen
+    files = sorted((n for n in os.listdir(folder) if n.endswith(('.out', '.err'))),
+                   key=lambda n: (int(re.match(r'\d+', n).group()), n))   # start order
+    if frozen is None:
+        if sum(size(os.path.join(folder, n)) for n in files) <= saver.LIMIT:
+            return
+        frozen, left = {}, saver.LIMIT
+        for n in files:
+            frozen[n] = min(size(os.path.join(folder, n)), left)
+            left -= frozen[n]
+    for n in files:
+        if size(os.path.join(folder, n)) > frozen.get(n, 0):
+            os.truncate(os.path.join(folder, n), frozen.get(n, 0))
 
 
 def write_index(folder, status, final=False):
     text = table(folder, final)
     body = 'status: %s\ncommand: %s\n%s\n%s' % (status, user_cmd, GAPS, text)
+    if frozen is not None:
+        body += '\nSaving stopped at 1 GB; later output was not saved.\n'
+    if run.dropped:
+        body += '\n' + saver.NOTE + '\n'
     p = os.path.join(folder, '0-index.txt')
     t = p + '.tmp'
     with open(t, 'w') as f:
@@ -265,6 +301,8 @@ def folder():
 
 def finish(rc):
     f = folder()
+    if WIN:
+        cap(f)
     ps = parts(f)
     if len(ps) < 2:
         return
@@ -279,7 +317,10 @@ def finish(rc):
     for k, (pid, _, name, _) in enumerate(ps, 1):
         names[pid] = '%d-%s' % (k, name)
     for pid, label in names.items():
-        for ext in ('.out', '.err', '.exit'):
+        for e in ('out', 'err'):
+            if (pid, e) in streams:
+                streams[label, e] = streams.pop((pid, e))
+        for ext in ('.out', '.err', '.tail.out', '.tail.err', '.exit'):
             src = os.path.join(f, pid + ext)
             if os.path.exists(src):
                 if ext == '.err' and os.path.getsize(src) == 0:
@@ -307,6 +348,118 @@ def finish(rc):
         note(PREFIX + '%s.\n' % ', '.join(failed))
 
 
+run = saver.Run()
+streams = {}   # (part id, 'out' or 'err') -> saver.Stream
+pipes = {}     # read fd of a fifo tee writes its copy to -> [stream, our write fd or None, part id]
+saving = True
+checked = 0
+
+
+def ring():
+    """Open the fifos of the parts named on the bell. Our own write end keeps them from
+    reading as ended before tee opens them."""
+    try:
+        ids = os.read(bell, 1 << 16).split()
+    except BlockingIOError:
+        return
+    for pid in ids:
+        listen(pid.decode())
+
+
+def listen(pid):
+    if (pid, 'out') in streams:
+        return
+    for e in ('out', 'err'):
+        p = os.path.join(fifos, '%s.%s' % (pid, e))
+        try:
+            r = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        w = os.open(p, os.O_WRONLY | os.O_NONBLOCK)
+        s = streams[pid, e] = saver.Stream(run, lambda pid=pid: os.path.join(folder(), pid), e)
+        if e == 'out':
+            open(s.path('head'), 'ab').close()
+        pipes[r] = [s, w, pid]
+
+
+def ended(pid):
+    if os.path.exists(os.path.join(folder(), pid + '.exit')):
+        return True
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def pump(timeout):
+    """Save what tee sent; a fifo ends once its wrapper did (its tees are done)."""
+    global checked
+    ready = select.select(list(pipes) + ([bell] if bell is not None else []), [], [], timeout)[0]
+    for fd in ready:
+        if fd == bell:
+            ring()
+            continue
+        data = os.read(fd, 1 << 16)
+        s = pipes[fd][0]
+        if data:
+            if saving:
+                s.write(data)
+            continue
+        os.close(fd)
+        del pipes[fd]
+        s.close()
+    if time.time() - checked > 0.05:
+        checked = time.time()
+        for p in pipes.values():
+            if p[1] is not None and ended(p[2]):
+                os.close(p[1])
+                p[1] = None
+
+
+def close_bell():
+    """Later programs run plainly; open the fifos of those already set up."""
+    global fifos, bell
+    os.rename(fifos, fifos + '.closed')
+    fifos += '.closed'
+    ring()
+    for n in os.listdir(fifos):
+        if n.endswith('.out'):
+            listen(n[:-4])
+    os.close(bell)
+    bell = None
+    end = time.time() + 1
+    while time.time() < end and any(ended(p[2]) for p in pipes.values()):
+        pump(0.05)
+    pump(0)
+    for s in streams.values():
+        s.finish()
+
+
+def handoff():
+    """Background jobs' tees keep writing: a child reads their fifos (not saved) and the relay until they end."""
+    if not pipes:
+        if rl:
+            rl.handoff()
+        return
+    if os.fork():
+        return
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_DFL)
+    global saving
+    saving = False
+    t = rl and rl.open and threading.Thread(target=rl.copy, args=(False,))
+    if t:
+        t.start()
+    while pipes:
+        pump(0.2)
+    if t:
+        t.join()
+    os._exit(0)
+
+
 def safely(fn, *a):
     try:
         return fn(*a)
@@ -324,12 +477,20 @@ try:
     if rl:
         rl.started()
     try:
+        last = 0
         while child.poll() is None:
+            if WIN:
+                time.sleep(0.2)
+                safely(cap, folder())
+            else:
+                pump(0.05)
+            if time.time() - last < 0.2:
+                continue
+            last = time.time()
             if live is None and len(parts(staged)) >= 2:
                 safely(promote)
             if live:
                 safely(write_index, live, 'running')
-            time.sleep(0.2)
     except Stopped as e:
         if not WIN:   # on Windows, Ctrl-C reached the child through the console
             try:
@@ -341,9 +502,13 @@ try:
     rc = child.returncode if child.returncode >= 0 else 128 - child.returncode
     if WIN and rc > 255:   # MSYS reports death by signal N as N << 8
         rc = 128 + (rc >> 8)
+    if not WIN:
+        safely(close_bell)
     if rl:
-        safely(rl.end)   # its output before our line
+        safely(rl.stop)   # its output before our line
     safely(finish, rc)
+    if not WIN:
+        safely(handoff)
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
     os._exit(rc)

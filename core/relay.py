@@ -13,7 +13,7 @@ class Relay:
         self.out, self.err = out[1], err[1]
         self.open = {out[0]: 1, err[0]: 2}
         self.sent = False
-        self.stop = False
+        self.stopping = False
         self.lock = threading.Lock()
         self.thread = threading.Thread(target=self.copy, daemon=True)
 
@@ -26,7 +26,7 @@ class Relay:
     def copy(self, stop=True):
         while self.open:
             ready = select.select(list(self.open), [], [], 0.05)[0]
-            if not ready and stop and self.stop:
+            if not ready and stop and self.stopping:
                 return
             for fd in ready:
                 data = os.read(fd, 1 << 16)
@@ -54,17 +54,22 @@ class Relay:
                 pass
             return True
 
-    def end(self):
-        """Stop copying; a background job still holding the pipes gets a child that copies until it closes them."""
-        if not self.thread.ident:   # the command never started
-            return
-        self.stop = True
-        self.thread.join()
-        if self.open and os.fork() == 0:
+    def stop(self):
+        if self.thread.ident:   # else the command never started
+            self.stopping = True
+            self.thread.join()
+
+    def handoff(self):
+        """A background job still holding the pipes gets a child that copies until it closes them."""
+        if self.thread.ident and self.open and os.fork() == 0:
             for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
                 signal.signal(s, signal.SIG_DFL)
             self.copy(stop=False)
             os._exit(0)
+
+    def end(self):
+        self.stop()
+        self.handoff()
 
 
 def relay():
