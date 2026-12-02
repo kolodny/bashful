@@ -395,12 +395,14 @@ def ended(pid):
 
 
 def pump(timeout):
-    """Save what tee sent; a fifo ends once its wrapper did (its tees are done)."""
+    """Save what tee sent; a fifo ends once its wrapper did (its tees are done). True if the bell rang."""
     global checked
     ready = select.select(list(pipes) + ([bell] if bell is not None else []), [], [], timeout)[0]
+    rang = False
     for fd in ready:
         if fd == bell:
             ring()
+            rang = True
             continue
         data = os.read(fd, 1 << 16)
         s = pipes[fd][0]
@@ -417,6 +419,7 @@ def pump(timeout):
             if p[1] is not None and ended(p[2]):
                 os.close(p[1])
                 p[1] = None
+    return rang
 
 
 def close_bell():
@@ -482,8 +485,8 @@ try:
             if WIN:
                 time.sleep(0.2)
                 safely(cap, folder())
-            else:
-                pump(0.05)
+            elif pump(0.05) and live is None and len(parts(staged)) >= 2:
+                safely(promote)   # the line goes first if nothing was written yet
             if time.time() - last < 0.2:
                 continue
             last = time.time()
