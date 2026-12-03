@@ -219,6 +219,8 @@ class Wrapper(Base):
                     self.assertEqual(re.findall(r'^  \d+-(\w+)\s+(\d+)', r.index, re.M),
                                      [('seq', '0'), ('mygrep', '0'), ('wc', '0'), ('mygrep', '1')])
                     self.assertEqual(read(os.path.join(r.dir, '2-mygrep.out')), '1\n2\n4\n5\n')
+                    err = os.path.join(r.dir, '2-mygrep.err')
+                    self.assertEqual(read(err) if os.path.exists(err) else '', '')
 
 
 class Exits(Base):

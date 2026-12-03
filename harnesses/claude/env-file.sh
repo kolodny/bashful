@@ -14,6 +14,8 @@ if [ -n "${BASHFUL_ACTIVE-}" ]; then
       __bashful_at=$(exec /bin/sh -c 'echo $PPID')   # macOS bash 3.2 has no BASHPID
       [ "$__bashful_at" = "$$" ] && __bashful_at= || __bashful_at=$__bashful_at.
       (
+        # zsh's MULTIOS would send the program's stdout down both the pipe and >&9.
+        [ -n "${ZSH_VERSION-}" ] && setopt no_multios
         id=$__bashful_at$(exec /bin/sh -c 'echo $PPID')
         fifo=$BASHFUL_SHIM_FIFOS/$id run=$BASHFUL_SHIM_RUN/$id save=$run
         if [ -n "${BASHFUL_SHIM_BELL-}" ]; then   # as in shim-wrapper
