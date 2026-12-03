@@ -112,6 +112,21 @@ def move_into(src, dst):
 
 
 def shown(path):
-    """path as $BASHFUL_ROOT/<run> when it's a run in that folder."""
+    """path/ as $BASHFUL_ROOT/<run>/ when it's a run in that folder, with the value once per
+    SessionStart (new, resumed, cleared or compacted conversation)."""
     root = os.environ.get('BASHFUL_ROOT')
-    return '$BASHFUL_ROOT/' + os.path.basename(path) if root and os.path.dirname(path) == root else path
+    if not root or os.path.dirname(path) != root:
+        return path + '/'
+    s = '$BASHFUL_ROOT/%s/' % os.path.basename(path)
+    started = os.environ.get('BASHFUL_STARTED')
+    seen = os.path.join(root, '.announced')
+    try:
+        with open(seen) as f:
+            last = f.read()
+    except OSError:
+        last = None
+    if started and last != started:
+        with open(seen, 'w') as f:
+            f.write(started)
+        s += ' (BASHFUL_ROOT=%s)' % root
+    return s

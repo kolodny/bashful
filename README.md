@@ -52,7 +52,7 @@ BASH_ENV = "/home/you/bashful/harnesses/codex/bash_env"
 ```
 
 Runs are saved in the temp folder: Claude's session folder (`$BASHFUL_ROOT` in
-its commands), `bashful/pi/` and `bashful/codex/`. Each run saves at most 1 GB. Once a folder passes 1 GB, the
+its commands; the first line after the conversation starts, resumes or compacts shows its value), `bashful/pi/` and `bashful/codex/`. Each run saves at most 1 GB. Once a folder passes 1 GB, the
 oldest runs are deleted.
 
 ## Testing

@@ -105,6 +105,19 @@ class Capture(Base):
                 self.assertRegex(r.err, r'saved to \$BASHFUL_ROOT/%s/' % re.escape(os.path.basename(r.dir)))
 
     @unix_only
+    def test_root_value_shown_once_per_session_start(self):
+        for b, sh in self.each():
+            with self.subTest(backend=b, shell=os.path.basename(sh)):
+                root = os.path.join(self.tmp, 's-%s-%s' % (b, os.path.basename(sh)))
+                argv = ([os.path.join(CORE, 'run'), root] if b == 'strace' else
+                        [sys.executable, '-I', os.path.join(CORE, 'shimrun.py'), root, ''])
+                shown = [('(BASHFUL_ROOT=%s)' % root) in subprocess.run(
+                             argv + [sh, '-c', 'cat < /dev/null | cat'], env=env(BASHFUL_ROOT=root, BASHFUL_STARTED=s),
+                             timeout=30, capture_output=True, text=True).stderr
+                         for s in ('a', 'a', 'b')]
+                self.assertEqual(shown, [True, False, True])
+
+    @unix_only
     def test_runs_numbered(self):
         for b, sh in self.each():
             with self.subTest(backend=b, shell=os.path.basename(sh)):

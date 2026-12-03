@@ -384,7 +384,7 @@ class Tracer:
             names = names[:2] + ['...']
         elif len(names) > 4:
             names = names[:2] + [f'... {len(names) - 3} more', names[-1]]
-        return f"[bashful] Each program's output ({', '.join(names)}) {'was' if final else 'is being'} saved to {saver.shown(out_dir)}/"
+        return f"[bashful] Each program's output ({', '.join(names)}) {'was' if final else 'is being'} saved to {saver.shown(out_dir)}"
 
     def finish(self):
         for ps in self.phases.values():

@@ -280,7 +280,7 @@ def saved(ps, f, final):
         names = names[:2] + ['...']
     elif len(names) > 4:
         names = names[:2] + ['... %d more' % (len(names) - 3), names[-1]]
-    return PREFIX + "Each program's output (%s) %s saved to %s/" % (', '.join(names), 'was' if final else 'is being', saver.shown(f))
+    return PREFIX + "Each program's output (%s) %s saved to %s" % (', '.join(names), 'was' if final else 'is being', saver.shown(f))
 
 
 def promote():
