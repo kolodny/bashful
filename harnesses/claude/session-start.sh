@@ -4,6 +4,12 @@
 # re-runs that script under bashful. Must print nothing: hook output goes to Claude.
 q() { printf '%s' "$1" | sed "s/'/'\\\\''/g"; }
 root=$(q "$CLAUDE_PLUGIN_ROOT")
+# A resume or plugin update keeps the session's file. Drop earlier copies' lines:
+# the first one sourced wins, so an old copy would keep running.
+if [ -f "$CLAUDE_ENV_FILE" ]; then
+  kept=$(grep -v -e '^__bashful_root=' -e '^BASHFUL_ROOT=' "$CLAUDE_ENV_FILE")
+  [ -n "$kept" ] && printf '%s\n' "$kept" > "$CLAUDE_ENV_FILE" || : > "$CLAUDE_ENV_FILE"
+fi
 # Runs go next to the session's scratchpad (hook input since Claude Code 2.1.257).
 dir=$(python3 -I -c '
 import json, os, sys
