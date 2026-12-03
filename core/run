@@ -1,6 +1,6 @@
 #!/bin/sh
 # Usage: run <output root> [--label <command shown in the index>] <shell> <shell args...>
-# Runs the shell, saving each process's output under <output root>/<run>/.
+# Runs the shell, saving each process's output under <output root>/<n>/.
 root=$1 label=
 shift
 [ "$1" = --label ] && { label=$2; shift 2; }
@@ -10,15 +10,13 @@ shift
 export BASHFUL_ACTIVE=1
 self=$(readlink -f "$0")
 command -v python3 >/dev/null 2>&1 || exec "$real" "$@"
-pid=$$
 case ${OSTYPE-} in msys* | cygwin*)
   case $(python3 -c 'import sys; sys.stdout.write(sys.platform)' 2>/dev/null) in
   cygwin | msys) ;;
-  win32)   # native Python: stop MSYS rewriting the script; pass Windows paths and pid instead
+  win32)   # native Python: stop MSYS rewriting the script; pass Windows paths instead
     export MSYS2_ARG_CONV_EXCL='*'
-    self=$(cygpath -m "$self") root=$(cygpath -m "$root") real=$(cygpath -m "$real")
-    read -r pid < /proc/$$/winpid ;;
+    self=$(cygpath -m "$self") root=$(cygpath -m "$root") real=$(cygpath -m "$real") ;;
   *) exec "$real" "$@" ;;   # e.g. the Store stub, which only prints a message
   esac ;;
 esac
-exec python3 -I "${self%/*}/boot.py" "${self%/*}/tracer.py" "$root/$(date +%s%N)-$pid" "$label" "$real" "$@"
+exec python3 -I "${self%/*}/boot.py" "${self%/*}/tracer.py" "$root" "$label" "$real" "$@"

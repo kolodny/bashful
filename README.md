@@ -7,7 +7,7 @@ command starts a second process, stderr gets one line when it ends, naming the
 folder and any program before the last that exited nonzero:
 
 ```
-[bashful] Each program's output (make, grep, ... 3 more, head) was saved to /tmp/claude-1000/<project>/<session>/bashful/<run>/. 2-grep exited 1.
+[bashful] Each program's output (make, grep, ... 3 more, head) was saved to $BASHFUL_ROOT/<run>/. 2-grep exited 1.
 ```
 
 If a second program starts before anything was written, the folder line goes
@@ -15,8 +15,9 @@ first instead, and only failed programs are named at the end. For this, output
 passes through bashful, except on a terminal, and its first half second waits
 for the line.
 
-`0-index.txt` lists each part with its exit code, line and byte counts and command (with
-strace, also where stdin, stdout and stderr pointed). Each part's output is in
+Runs are numbered `1/`, `2/`, …. `0-index.txt` lists each part with its exit code, line and
+byte counts, pid and command (with strace, also where stdin, stdout and stderr pointed), and
+the shell's pid. Each part's output is in
 `<part>.out` and `<part>.err`, written live. Past 100 MB, the last 100 MB goes to
 `<part>.tail.out` or `.tail.err`; until the command ends, a full tail file is
 written in a loop, so its start is not the oldest output. Commands that run a
@@ -50,8 +51,8 @@ ZDOTDIR = "/home/you/bashful/harnesses/codex/zsh"
 BASH_ENV = "/home/you/bashful/harnesses/codex/bash_env"
 ```
 
-Runs are saved in the temp folder: Claude's session folder, `bashful/pi/` and
-`bashful/codex/`. Each run saves at most 1 GB. Once a folder passes 1 GB, the
+Runs are saved in the temp folder: Claude's session folder (`$BASHFUL_ROOT` in
+its commands), `bashful/pi/` and `bashful/codex/`. Each run saves at most 1 GB. Once a folder passes 1 GB, the
 oldest runs are deleted.
 
 ## Testing

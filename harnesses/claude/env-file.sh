@@ -28,7 +28,7 @@ if [ -n "${BASHFUL_ACTIVE-}" ]; then
         export BASHFUL_SHIM_FIFOS=
         { { { "__bashful_orig_$@" 9>&-; printf '%s\n' "$?" 2>/dev/null > "$run.exit"; } |
             { trap '' INT; exec "$BASHFUL_SHIM_TEE" -a "$save.out" 2>/dev/null 9>&-; }; } 2>&1 >&9 9>&- |
-          { trap '' INT; exec "$BASHFUL_SHIM_TEE" -a "$save.err" >&2 2>/dev/null 9>&-; }; } 9>&1
+          ( trap '' INT; exec "$BASHFUL_SHIM_TEE" -a "$save.err" >&2 2>/dev/null 9>&- ); } 9>&1   # (): zsh runs a last stage in this shell
         rc=
         { read -r rc < "$run.exit"; } 2>/dev/null
         "$BASHFUL_SHIM_RM" -f "$fifo.out" "$fifo.err"

@@ -58,10 +58,8 @@ class Base(unittest.TestCase):
         root = os.path.join(self.tmp, 'runs-%d' % len(os.listdir(self.tmp)))
         if backend == 'strace':
             argv = [os.path.join(core, 'run'), root] + (['--label', label] if label else []) + [shell, '-c', cmd]
-            out_dir = root
         else:
-            out_dir = os.path.join(root, 'run')
-            argv = [sys.executable, '-I', os.path.join(core, 'shimrun.py'), out_dir, label, shell, '-c', cmd]
+            argv = [sys.executable, '-I', os.path.join(core, 'shimrun.py'), root, label, shell, '-c', cmd]
         # Output goes to files: a background job holds a pipe open after the command ends.
         with open(os.path.join(self.tmp, 'out'), 'w+') as o, open(os.path.join(self.tmp, 'err'), 'w+') as e:
             start = time.time()
@@ -70,7 +68,7 @@ class Base(unittest.TestCase):
             seconds = time.time() - start
             o.seek(0); e.seek(0)
             p.stdout, p.stderr = o.read(), e.read()
-        return Run(os.path.dirname(out_dir) if backend == 'shims' else out_dir, p, seconds)
+        return Run(root, p, seconds)
 
     def pause(self):
         """A shell-only wait (no program, so no part) past the relay's hold of early output."""
@@ -96,8 +94,26 @@ class Capture(Base):
                 parts = r.parts()
                 self.assertEqual(parts['sort'][0], 'w\nq\n')
                 self.assertEqual(parts['head'][0], 'w\n')
-                self.assertRegex(r.index, r'  2/0 +4/0 +sort -r\n')
+                self.assertRegex(r.index, r'  2/0 +4/0 +\d+ +sort -r\n')
                 self.assertRegex(r.err, r"Each program's output \(sort, head(, \.\.\.)?\) (was|is being) saved to ")
+
+    def test_folder_named_by_bashful_root(self):
+        for b, sh in self.each():
+            with self.subTest(backend=b, shell=os.path.basename(sh)):
+                root = os.path.join(self.tmp, 'runs-%d' % len(os.listdir(self.tmp)))   # as run_cmd picks it
+                r = self.run_cmd(b, sh, 'echo a | cat | cat', BASHFUL_ROOT=root)
+                self.assertRegex(r.err, r'saved to \$BASHFUL_ROOT/%s/' % re.escape(os.path.basename(r.dir)))
+
+    @unix_only
+    def test_runs_numbered(self):
+        for b, sh in self.each():
+            with self.subTest(backend=b, shell=os.path.basename(sh)):
+                root = os.path.join(self.tmp, 'n-%s-%s' % (b, os.path.basename(sh)))
+                argv = ([os.path.join(CORE, 'run'), root] if b == 'strace' else
+                        [sys.executable, '-I', os.path.join(CORE, 'shimrun.py'), root, ''])
+                for cmd in ('cat < /dev/null | cat', 'cat < /dev/null', 'cat < /dev/null | cat'):   # one program saves nothing
+                    subprocess.run(argv + [sh, '-c', cmd], env=env(), timeout=30, capture_output=True)
+                self.assertEqual(sorted(os.listdir(root)), ['1', '2'])
 
     def test_failed_stage_named_on_stderr(self):
         for b, sh in self.each():
@@ -198,7 +214,7 @@ class Limit(Base):
                 self.assertEqual(read(os.path.join(r.dir, '1-seq.out')), full[:100000])
                 self.assertEqual(read(os.path.join(r.dir, '1-seq.tail.out')), full[-100000:])
                 self.assertIn('Some output was not saved', r.index)
-                self.assertRegex(r.index, r' 999999/0 +%d/0 +seq 999999\n' % len(full))
+                self.assertRegex(r.index, r' 999999/0 +%d/0 +\d+ +seq 999999\n' % len(full))
                 r = self.run_cmd(b, sh, 'seq 999999 | cat | wc -l', core=core)
                 self.assertEqual(int(r.out), 999999)   # the command still got everything
                 saved = sum(os.path.getsize(os.path.join(r.dir, f)) for f in os.listdir(r.dir) if f != '0-index.txt')
@@ -216,6 +232,7 @@ class Wrapper(Base):
             for _ in range(3):   # ordering was a race
                 with self.subTest(shell=os.path.basename(sh)):
                     r = self.run_cmd('shims', sh, cmd)
+                    self.assertEqual(r.rc, 1)   # the function's exit
                     self.assertEqual(re.findall(r'^  \d+-(\w+)\s+(\d+)', r.index, re.M),
                                      [('seq', '0'), ('mygrep', '0'), ('wc', '0'), ('mygrep', '1')])
                     self.assertEqual(read(os.path.join(r.dir, '2-mygrep.out')), '1\n2\n4\n5\n')
@@ -254,7 +271,7 @@ class Exits(Base):
             with self.subTest(backend=b, shell=os.path.basename(sh)):
                 root = os.path.join(self.tmp, 'int-%s-%s' % (b, os.path.basename(sh)))
                 argv = ([os.path.join(CORE, 'run'), root] if b == 'strace' else
-                        [sys.executable, '-I', os.path.join(CORE, 'shimrun.py'), os.path.join(root, 'run'), ''])
+                        [sys.executable, '-I', os.path.join(CORE, 'shimrun.py'), root, ''])
                 p = subprocess.Popen(argv + [sh, '-c', 'sleep 30 | cat'], env=env(), start_new_session=True,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 time.sleep(1.5)
@@ -279,7 +296,7 @@ class Untraced(Base):
     def test_without_python(self):
         bin_dir = os.path.join(self.tmp, 'bin')   # just what core/run itself needs
         os.mkdir(bin_dir)
-        for tool in ('readlink', 'date'):
+        for tool in ('readlink',):
             os.symlink(shutil.which(tool), os.path.join(bin_dir, tool))
         p, saved = self.run_plain('echo a; exit 4', PATH=bin_dir)
         self.assertEqual((p.returncode, p.stdout, saved), (4, 'a\n', False))
@@ -290,17 +307,18 @@ class Sweep(Base):
     def test_oldest_finished_runs_deleted_past_1gb(self):
         root = os.path.join(self.tmp, 'runs')
         dead = 2 ** 22 + 12345   # above any real pid limit
-        for i, pid in enumerate([dead, dead + 1, os.getpid()]):
-            d = os.path.join(root, '%d-%d' % (i, pid))
+        runs = [('running', os.getpid()), ('running', dead), ('finished', dead), ('finished', dead), ('finished', dead)]
+        for i, (status, pid) in enumerate(runs, 1):
+            d = os.path.join(root, str(i))
             os.makedirs(d)
+            with open(os.path.join(d, '0-index.txt'), 'w') as f:
+                f.write('status: %s\ncommand: x\npid: %d\n' % (status, pid))
             with open(os.path.join(d, '1-x.out'), 'wb') as f:
-                f.truncate(450 << 20)   # sparse
+                f.truncate(300 << 20)   # sparse
             os.utime(os.path.join(d, '1-x.out'), (1000 + i, 1000 + i))
         subprocess.run([os.path.join(CORE, 'run'), root, SHELLS[0], '-c', 'true'], env=env(), timeout=30)
-        left = sorted(os.listdir(root))
-        self.assertNotIn('0-%d' % dead, left)                          # oldest finished: deleted
-        self.assertIn('1-%d' % (dead + 1), left)                       # under 1 GB again: kept
-        self.assertIn('2-%d' % os.getpid(), left)                      # still running: kept
+        # Oldest first until under 1 GB: killed and finished runs go, a running one stays.
+        self.assertEqual(sorted(os.listdir(root)), ['1', '4', '5'])
 
 
 if __name__ == '__main__':

@@ -1,12 +1,13 @@
-"""Usage: tracer.py <output dir> <label> <shell> <shell args...>   (via boot.py; Python 3.6+)
+"""Usage: tracer.py <output root> <label> <shell> <shell args...>   (via boot.py; Python 3.6+)
 
-Runs the shell under strace and keeps <output dir> up to date: one part per
+Runs the shell under strace and keeps <output root>/<n> up to date: one part per
 process (split at exec) with its argv, where fds 0-2 pointed, what it wrote to
 stdout and stderr, and its exit.
 """
 import ctypes, glob, os, re, shlex, shutil, signal, subprocess, sys, tempfile, time
 
-out_dir, label = sys.argv[1], sys.argv[2]
+root, label = sys.argv[1], sys.argv[2]
+out_dir = None   # root/<n>, claimed once there are two parts
 cmd = sys.argv[3:]
 
 def note(text):
@@ -179,8 +180,9 @@ class Tracer:
         self.parts.append(P)
         self.dirty = True
         if len(self.parts) == 2 and not self.dir_ready:   # one process isn't worth a folder
-            os.makedirs(os.path.dirname(out_dir), exist_ok=True)
-            shutil.move(self.dir, out_dir)
+            global out_dir
+            out_dir = saver.claim(root)
+            saver.move_into(self.dir, out_dir)
             self.dir, self.dir_ready = out_dir, True
             for Q in self.parts:
                 self.close(Q)            # reopen under the new path on next write
@@ -351,11 +353,11 @@ class Tracer:
             status = P['exit'] or ('running' if P['alive'] else '-')
             rows.append([P['base'], status,
                          where(fds.get('0'), '0'), where(fds.get('1'), '1'), where(fds.get('2'), '2'),
-                         f"{P['lout']}/{P['lerr']}", f"{P['nout']}/{P['nerr']}", describe(P)])
+                         f"{P['lout']}/{P['lerr']}", f"{P['nout']}/{P['nerr']}", str(P['pid']), describe(P)])
         return rows
 
     def table(self):
-        head = ['part', 'exit', 'stdin', 'stdout', 'stderr', 'lines out/err', 'bytes out/err', 'command']
+        head = ['part', 'exit', 'stdin', 'stdout', 'stderr', 'lines out/err', 'bytes out/err', 'pid', 'command']
         rows = self.rows()
         widths = [max(len(str(r[i])) for r in rows + [head]) for i in range(len(head) - 1)]
         fmt = lambda r: '  '.join(str(c).ljust(w) for c, w in zip(r, widths)) + '  ' + r[-1]
@@ -365,7 +367,7 @@ class Tracer:
         self.dirty = False
         if not self.dir_ready:
             return
-        lines = [f'command: {user_cmd}', f"status: {'finished' if final else 'running'}", '']
+        lines = [f'command: {user_cmd}', f"status: {'finished' if final else 'running'}", f'pid: {self.root}', '']
         lines += self.table()
         if any(P['exit'] == 'detached' for P in self.parts):
             lines += ['', '"detached": still running when the command ended; later output isn\'t saved.']
@@ -382,7 +384,7 @@ class Tracer:
             names = names[:2] + ['...']
         elif len(names) > 4:
             names = names[:2] + [f'... {len(names) - 3} more', names[-1]]
-        return f"[bashful] Each program's output ({', '.join(names)}) {'was' if final else 'is being'} saved to {out_dir}/"
+        return f"[bashful] Each program's output ({', '.join(names)}) {'was' if final else 'is being'} saved to {saver.shown(out_dir)}/"
 
     def finish(self):
         for ps in self.phases.values():
@@ -471,7 +473,7 @@ if broken is None and not tracer.execs:   # strace never started the shell: safe
         note(f'[bashful] strace failed (exit {rc}), using PATH shims\n')
     if rl:
         rl.release_and_handoff()
-    os.execv(sys.executable, [sys.executable, '-I', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'shimrun.py'), out_dir, label] + cmd)
+    os.execv(sys.executable, [sys.executable, '-I', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'shimrun.py'), root, label] + cmd)
 
 if detached:
     for phases in tracer.phases.values():

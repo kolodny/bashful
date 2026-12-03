@@ -1,4 +1,4 @@
-"""Usage: boot.py <tracer.py> <output dir> <label> <shell> <shell args...>
+"""Usage: boot.py <tracer.py> <output root> <label> <shell> <shell args...>
 
 Picks a backend, or runs the shell untraced if none can work. Kept to syntax
 any python3 parses, so an old python reaches the fallback instead of a
@@ -6,7 +6,7 @@ SyntaxError in tracer.py.
 """
 import os, re, shutil, signal, subprocess, sys, tempfile
 
-tracer, out_dir, shell = sys.argv[1], sys.argv[2], sys.argv[4:]
+tracer, root, shell = sys.argv[1], sys.argv[2], sys.argv[4:]
 LIMIT = 1 << 30   # bytes of runs to keep in a folder
 WIN = os.name == "nt"
 if WIN:
@@ -42,17 +42,27 @@ def alive(pid):
     return code.value == 259   # STILL_ACTIVE
 
 
+def done(run):
+    """Finished, or its shell is gone (killed outright). No index yet: just moved in, running."""
+    try:
+        with open(os.path.join(run, "0-index.txt")) as f:
+            head = f.read(4096)
+    except OSError:
+        return False
+    pid = re.search(r"^pid: (\d+)$", head, re.M)
+    return re.search(r"^status: finished", head, re.M) is not None or pid is not None and not alive(int(pid.group(1)))
+
+
 def sweep(root):
-    """Delete the oldest finished runs (pid in the name gone) while root holds more than LIMIT."""
+    """Delete the oldest finished runs while root holds more than LIMIT."""
     runs, total = [], 0
     for e in os.scandir(root):
-        m = re.match(r"^\d+-(\d+)$", e.name)
-        if not m or not e.is_dir(follow_symlinks=False):
+        if not e.name.isdigit() or not e.is_dir(follow_symlinks=False):   # a live shim run is a symlink
             continue
         stats = [f.stat(follow_symlinks=False) for f in os.scandir(e.path)]
         size = sum(s.st_size for s in stats)
         total += size
-        if not alive(int(m.group(1))):
+        if done(e.path):
             runs.append((max([s.st_mtime for s in stats] or [0]), size, e.path))
     for _, size, path in sorted(runs):
         if total <= LIMIT:
@@ -62,7 +72,7 @@ def sweep(root):
 
 
 try:
-    sweep(os.path.dirname(out_dir))
+    sweep(root)
 except OSError:
     pass
 

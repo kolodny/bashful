@@ -1,7 +1,7 @@
 """Saves a stream's first HEAD bytes to <part>.<ext> and its last TAIL bytes to
 <part>.tail.<ext>, at most LIMIT bytes per run.
 """
-import os
+import os, shutil
 
 LIMIT = 1 << 30
 HEAD = TAIL = 100 << 20
@@ -87,3 +87,31 @@ class Stream:
                 f.seek(0)
                 f.write(d[self.pos:] + d[:self.pos])
             self.pos = 0
+
+
+def claim(root, make=os.mkdir):
+    """Create root/<n> with make, n one past the highest; a run racing for n gets the next."""
+    os.makedirs(root, exist_ok=True)
+    n = max([int(x) for x in os.listdir(root) if x.isdigit()] or [0]) + 1
+    while True:
+        p = os.path.join(root, str(n))
+        try:
+            make(p)
+            return p
+        except FileExistsError:
+            n += 1
+
+
+def move_into(src, dst):
+    """Move folder src's files into the empty folder dst."""
+    try:
+        os.rename(src, dst)   # replaces an empty folder, except on Windows
+    except OSError:   # copy: a moved file would still get a background job's late output
+        for n in os.listdir(src):
+            shutil.copy2(os.path.join(src, n), os.path.join(dst, n))
+
+
+def shown(path):
+    """path as $BASHFUL_ROOT/<run> when it's a run in that folder."""
+    root = os.environ.get('BASHFUL_ROOT')
+    return '$BASHFUL_ROOT/' + os.path.basename(path) if root and os.path.dirname(path) == root else path

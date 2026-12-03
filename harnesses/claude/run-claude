@@ -12,6 +12,8 @@ if [ -z "$root" ] && [ -n "$CLAUDE_CODE_SESSION_ID" ]; then
     [ -d "$d" ] && root="$d/bashful" && break
   done
 fi
+# The line names the folder as $BASHFUL_ROOT; commands see it, so Claude can echo it.
+[ -n "$root" ] && export BASHFUL_ROOT="$root"
 # The model's command is the first eval in Claude's script.
 label=$(python3 -I -c '
 import re, shlex, sys

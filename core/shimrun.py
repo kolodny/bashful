@@ -1,4 +1,4 @@
-"""Usage: shimrun.py <output dir> <label> <shell> <shell args...>   (via boot.py; Python 3.6+)
+"""Usage: shimrun.py <output root> <label> <shell> <shell args...>   (via boot.py; Python 3.6+)
 
 Fallback without strace: a cached folder first on PATH links every program
 name on PATH to shim-wrapper, which saves each program's output and exit.
@@ -7,7 +7,8 @@ command.
 """
 import hashlib, os, re, select, shlex, shutil, signal, stat, subprocess, sys, tempfile, threading, time
 
-out_dir, label = sys.argv[1], sys.argv[2]
+root, label = sys.argv[1], sys.argv[2]
+out_dir = None   # root/<n>, claimed once the run is shown
 cmd = sys.argv[3:]
 here = os.path.dirname(os.path.abspath(__file__))
 wrapper = os.path.join(here, 'shim-wrapper')
@@ -207,17 +208,19 @@ def show(args):
     return ' '.join(shlex.quote(a) for a in args).replace('\n', '\\n')
 
 
-def table(folder, final=False):
-    """Rows for the index; with final, files already carry their part names."""
-    rows = [('part', 'exit', 'lines out/err', 'bytes out/err', 'command')]
+def table(folder, pids=None):
+    """Rows for the index; with pids ({part name: id}), files already carry their part names."""
+    rows = [('part', 'exit', 'lines out/err', 'bytes out/err', 'pid', 'command')]
     ps = parts(folder)
+    final = pids is not None
     for k, (pid, _, name, args) in enumerate(ps, 1):
         label = pid if final else '%d-%s' % (k, name)
+        shown_pid = (pids[pid] if final else pid).rsplit('.', 1)[-1]   # env-file.sh's ids are <stage pid>.<pid>
         base = os.path.join(folder, pid)
         ex = read(base + '.exit')
         ex = ex.strip() if ex else ('?' if final else 'running')
         c = [count(folder, pid, e) for e in ('out', 'err')]
-        rows.append((label, ex, '%d/%d' % (c[0][0], c[1][0]), '%d/%d' % (c[0][1], c[1][1]), show([name] + args)))
+        rows.append((label, ex, '%d/%d' % (c[0][0], c[1][0]), '%d/%d' % (c[0][1], c[1][1]), shown_pid, show([name] + args)))
     w = [max(len(r[c]) for r in rows) for c in range(len(rows[0]) - 1)]
     return ''.join('  ' + '  '.join(c.ljust(n) for c, n in zip(r, w)) + '  ' + r[-1] + '\n' for r in rows)
 
@@ -252,9 +255,9 @@ def cap(folder):
             os.truncate(os.path.join(folder, n), frozen.get(n, 0))
 
 
-def write_index(folder, status, final=False):
-    text = table(folder, final)
-    body = 'status: %s\ncommand: %s\n%s\n%s' % (status, user_cmd, GAPS, text)
+def write_index(folder, status, pids=None):
+    text = table(folder, pids)
+    body = 'status: %s\ncommand: %s\npid: %d\n%s\n%s' % (status, user_cmd, child.pid, GAPS, text)
     if frozen is not None:
         body += '\nSaving stopped at 1 GB; later output was not saved.\n'
     if run.dropped:
@@ -277,16 +280,15 @@ def saved(ps, f, final):
         names = names[:2] + ['...']
     elif len(names) > 4:
         names = names[:2] + ['... %d more' % (len(names) - 3), names[-1]]
-    return PREFIX + "Each program's output (%s) %s saved to %s/" % (', '.join(names), 'was' if final else 'is being', f)
+    return PREFIX + "Each program's output (%s) %s saved to %s/" % (', '.join(names), 'was' if final else 'is being', saver.shown(f))
 
 
 def promote():
     """Show the run at out_dir once there are two parts (one isn't worth a folder). A symlink:
     moving the folder would lose what a wrapper writes during the move."""
-    global live, told
-    os.makedirs(os.path.dirname(out_dir), exist_ok=True)
+    global live, told, out_dir
     try:
-        os.symlink(staged, out_dir)
+        out_dir = saver.claim(root, lambda p: os.symlink(staged, p))
     except OSError:
         live = False
         return
@@ -305,17 +307,22 @@ def finish(rc):
     ps = parts(f)
     if len(ps) < 2:
         return
+    global out_dir, live
     if live:
         os.remove(out_dir)   # the symlink
-    os.makedirs(os.path.dirname(out_dir), exist_ok=True)
-    try:
-        os.rename(staged, out_dir)
-    except OSError:   # another filesystem
-        shutil.copytree(staged, out_dir)
+        try:
+            os.mkdir(out_dir)
+        except FileExistsError:   # a starting run took the number in between
+            out_dir = None
+    if not out_dir:
+        out_dir = saver.claim(root)
+    saver.move_into(staged, out_dir)
+    live = live and out_dir   # background jobs' late parts go here, not to a reused number
     f = out_dir
     names = {}
     for k, (pid, _, name, _) in enumerate(ps, 1):
         names[pid] = '%d-%s' % (k, name)
+    pids = {label: pid for pid, label in names.items()}
     for pid, label in names.items():
         for e in ('out', 'err'):
             if (pid, e) in streams:
@@ -328,7 +335,7 @@ def finish(rc):
                     continue
                 os.rename(src, os.path.join(f, label + ext))
         os.rename(os.path.join(f, pid + '.meta'), os.path.join(f, label + '.meta'))
-    write_index(f, 'finished (exit %s)' % rc, True)
+    write_index(f, 'finished (exit %s)' % rc, pids)
     failed = []
     for label in list(names.values())[:-1]:
         code = (read(os.path.join(f, label + '.exit')) or '').strip()
