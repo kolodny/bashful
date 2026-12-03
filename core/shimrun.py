@@ -271,7 +271,7 @@ def write_index(folder, status, pids=None):
 
 live = False if WIN else None   # out_dir once linked there; False if it can't be
 told = False   # the line went first
-rl = None if WIN else relay()   # Windows: untested
+rl = relay()
 
 
 def saved(ps, f, final):
@@ -287,6 +287,14 @@ def promote():
     """Show the run at out_dir once there are two parts (one isn't worth a folder). A symlink:
     moving the folder would lose what a wrapper writes during the move."""
     global live, told, out_dir
+    if WIN:   # symlinks need admin: reserve the number, files stay in staged until the end
+        try:
+            out_dir = saver.claim(root)
+        except OSError:
+            out_dir = ''   # not again; finish() claims one
+            return
+        told = bool(rl) and rl.first(saved(parts(staged), out_dir, False) + '\n')
+        return
     try:
         out_dir = saver.claim(root, lambda p: os.symlink(staged, p))
     except OSError:
@@ -495,8 +503,11 @@ try:
         due = None   # when to move the folder: soon after a second program starts
         while child.poll() is None:
             if WIN:
-                time.sleep(0.2)
-                safely(cap, folder())
+                time.sleep(0.05)
+                if out_dir is None and rl and not rl.sent and len(parts(staged)) >= 2:
+                    safely(promote)   # the line first, while output is still held
+                if time.time() - last >= 0.2:
+                    safely(cap, folder())
             elif pump(0.01 if due else 0.05) and live is None and due is None and len(parts(staged)) >= 2:
                 due = time.time() + 0.1   # the rest of a pipeline starts too, for the line's names
             if due and time.time() >= due:
@@ -528,6 +539,8 @@ try:
     safely(finish, rc)
     if not WIN:
         safely(handoff)
+    elif rl:
+        safely(rl.release_and_handoff)   # held output, after our line
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
     os._exit(rc)

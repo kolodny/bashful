@@ -1,5 +1,5 @@
 {
   "name": "bashful",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Saves what each stage of an agent's shell pipeline wrote, not just what reached the end."
 }

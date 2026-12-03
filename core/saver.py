@@ -94,7 +94,7 @@ def claim(root, make=os.mkdir):
     os.makedirs(root, exist_ok=True)
     n = max([int(x) for x in os.listdir(root) if x.isdigit()] or [0]) + 1
     while True:
-        p = os.path.join(root, str(n))
+        p = root + '/' + str(n)   # not os.sep: the shell reads the path
         try:
             make(p)
             return p

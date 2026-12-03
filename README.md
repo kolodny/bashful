@@ -72,7 +72,7 @@ python3 -m unittest
 - When it can't save (e.g. a read-only temp folder), it runs the command as
   is, silently. Set `BASHFUL_DEBUG=1` to print why.
 - Output of background processes after the command ends isn't saved.
-- Windows: tested with Git Bash and native Windows Python; output is saved
-  when the command ends, not live.
+- Windows: tested with Git Bash and native Windows Python; the folder line
+  still goes first, but the folder stays empty until the command ends.
 - Codex: needs zsh or bash as your login shell; overrides any `ZDOTDIR` or
   `BASH_ENV` you export.

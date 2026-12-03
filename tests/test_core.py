@@ -72,10 +72,12 @@ class Base(unittest.TestCase):
 
     def pause(self):
         """A shell-only wait (no program, so no part) past the relay's hold of early output."""
-        if WIN:   # no relay, nothing waits
-            return ':'
         f = os.path.join(self.tmp, 'pause')
-        if not os.path.exists(f):
+        if WIN:   # no os.mkfifo: MSYS's mkfifo, and the shell's form of the path
+            f = subprocess.check_output(['cygpath', '-u', f], universal_newlines=True).strip()
+            if subprocess.call(['test', '-p', f]):
+                subprocess.check_call(['mkfifo', f])
+        elif not os.path.exists(f):
             os.mkfifo(f)
         return 'read -t 1 x <> %s' % f
 
@@ -146,6 +148,43 @@ class Capture(Base):
                 self.assertRegex(r.out, r"^\[bashful\] Each program's output \(sleep, cat, \.\.\.\) is being saved to .*/\nearly\n$")
                 r = self.run_cmd(b, sh, 'echo early; %s; sleep 1 | cat' % self.pause(), merged=True)
                 self.assertRegex(r.out, r"^early\n\[bashful\] Each program's output \(sleep, cat\) was saved to ")
+
+    @unittest.skipUnless(WIN, 'Windows relay: threads, no live folder')
+    def test_line_goes_first_on_windows(self):
+        for b, sh in self.each():
+            with self.subTest(backend=b, shell=os.path.basename(sh)):
+                r = self.run_cmd(b, sh, 'echo early | cat | cat; echo done', merged=True)
+                self.assertRegex(r.out, r"^\[bashful\] Each program's output \(cat, cat.*\) (is being|was) saved to .*/\nearly\ndone\n$")
+                self.assertIn('/%s/\n' % os.path.basename(r.dir), r.out)   # not os.sep: the shell reads the path
+                r = self.run_cmd(b, sh, 'echo a | cat | cat; echo e >&2')   # stderr stays stderr
+                self.assertEqual(r.out, 'a\n')
+                self.assertRegex(r.err, r"^\[bashful\] Each program's output .* (is being|was) saved to .*/\ne\n$")
+                r = self.run_cmd(b, sh, 'echo early; sleep 1 | cat', merged=True)   # early output waits for the line
+                self.assertRegex(r.out, r"^\[bashful\] Each program's output \(sleep, cat, \.\.\.\) is being saved to .*/\nearly\n$")
+                r = self.run_cmd(b, sh, 'sleep 1 | sh -c "cat; exit 3" | cat; echo done', merged=True)
+                self.assertRegex(r.out, r"^\[bashful\] Each program's output \(sleep, sh, \.\.\.\) is being saved to .*/\ndone\n"
+                                        r"\[bashful\] \d+-sh exited 3\.\n$")
+                r = self.run_cmd(b, sh, 'echo early; %s; sleep 1 | cat' % self.pause(), merged=True)   # past the hold
+                self.assertRegex(r.out, r"^early\n\[bashful\] Each program's output \(sleep, cat\) was saved to ")
+                self.assertTrue(os.path.exists(os.path.join(r.dir, '0-index.txt')))   # files moved into the reserved folder
+                r = self.run_cmd(b, sh, 'echo only')   # one program: no line, output still comes
+                self.assertEqual((r.out, r.err), ('only\n', ''))
+
+    @unittest.skipUnless(WIN, 'Windows relay hands pipes to a copier process')
+    def test_background_job_output_after_exit_on_windows(self):
+        for b, sh in self.each():
+            with self.subTest(backend=b, shell=os.path.basename(sh)):
+                out = os.path.join(self.tmp, 'bg.out')
+                with open(out, 'w+') as o:
+                    p = subprocess.run([sys.executable, '-I', os.path.join(CORE, 'shimrun.py'),
+                                        os.path.join(self.tmp, 'bg'), '', sh, '-c',
+                                        'echo a | cat | cat; (sleep 1; echo late) &'],
+                                       stdout=o, stderr=o, env=env(), timeout=30)
+                    start = time.time()
+                    while 'late' not in read(out) and time.time() - start < 5:
+                        time.sleep(0.1)
+                self.assertEqual(p.returncode, 0)
+                self.assertRegex(read(out), r"^\[bashful\] .*\na\nlate\n$")
 
     def test_long_failure_list_elided(self):
         for b, sh in self.each():
