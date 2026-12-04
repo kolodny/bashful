@@ -307,6 +307,30 @@ class Wrapper(Base):
                     self.assertEqual(read(err) if os.path.exists(err) else '', '')
 
 
+class Harness(Base):
+    """Claude Code 2.1.336 on Windows can hand a command to a Git Bash it started ahead, running this."""
+    WAITING = ("(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 )) && \\builtin printf . >> \"$__CLAUDE_MARK_PATH\" && "
+               "IFS= \\builtin read -r -d '' __claude_bytes && [[ $__claude_bytes == [0-9][0-9][0-9][0-9][0-9] ]] && "
+               "LC_ALL=C IFS= \\builtin read -r -N \"$__claude_bytes\" __claude_line && \\builtin printf . >> \"$__CLAUDE_MARK_PATH\" || "
+               "{ \\builtin echo 'This command did not run. The shell stopped waiting. Run it again.'; \\builtin exit 126; }; "
+               "SECONDS=0; eval \"\\builtin unset -v __CLAUDE_MARK_PATH __claude_bytes __claude_line; $__claude_line\"")
+
+    def test_command_handed_to_a_shell_started_ahead(self):
+        bash = shutil.which('bash')
+        if subprocess.call([bash, '-c', '(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 ))']):
+            self.skipTest('needs bash 4.4')
+        env_file = os.path.join(self.tmp, 'env')
+        subprocess.run(['sh', os.path.join(ROOT, 'harnesses', 'claude', 'session-start.sh')], input='{}', text=True,
+                       env=env(CLAUDE_ENV_FILE=env_file, CLAUDE_PLUGIN_ROOT=ROOT), check=True, timeout=30)
+        script = (read(env_file) + 'eval \'printf "a\\nb\\n" | head -1\'\n').encode()
+        self.assertIn(b'BASH_EXECUTION_STRING', script)   # Claude then starts a shell for it instead
+        mark = os.path.join(self.tmp, 'mark')
+        open(mark, 'w').close()
+        p = subprocess.run([bash, '-c', self.WAITING], input=b'%05d\0' % len(script) + script,
+                           env=env(__CLAUDE_MARK_PATH=mark), capture_output=True, timeout=30)
+        self.assertEqual((p.returncode, p.stdout), (0, b'a\n'), p.stderr)
+
+
 class Exits(Base):
     def test_exit_code(self):
         for b, sh in self.each():

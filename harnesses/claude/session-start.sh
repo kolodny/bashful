@@ -18,4 +18,6 @@ d and sys.stdout.write(os.path.dirname(d.rstrip("/")))' 2>/dev/null)
 # Changes on every start, resume, clear and compact: the next folder line then shows BASHFUL_ROOT's value.
 printf "%s\n" "BASHFUL_STARTED=$(date +%s)-$$; export BASHFUL_STARTED" >> "$CLAUDE_ENV_FILE"
 [ -n "$dir" ] && printf "%s\n" "BASHFUL_ROOT='$(q "$dir")/bashful'; export BASHFUL_ROOT" >> "$CLAUDE_ENV_FILE"
-printf "%s\n" "__bashful_root='$root'; . \"\$__bashful_root/harnesses/claude/env-file.sh\"; unset __bashful_root" >> "$CLAUDE_ENV_FILE"
+# Naming BASH_EXECUTION_STRING here keeps Claude on Windows from handing the
+# command to a Git Bash started ahead, whose own script that variable would hold.
+printf "%s\n" "__bashful_root='$root'; . \"\$__bashful_root/harnesses/claude/env-file.sh\"; unset __bashful_root   # reads BASH_EXECUTION_STRING" >> "$CLAUDE_ENV_FILE"

@@ -70,6 +70,10 @@ else
     __bashful_script=${BASH_EXECUTION_STRING-}
     __bashful_shell=$BASH
   fi
-  [ -n "$__bashful_script" ] && exec "$__bashful_root/harnesses/claude/run-claude" "$__bashful_shell" -c "$__bashful_script"
+  # Only Claude's own script, which holds the line that sourced this: some other
+  # script around it (as in a shell started ahead) can't run a second time.
+  case $__bashful_script in *__bashful_root=*)
+    exec "$__bashful_root/harnesses/claude/run-claude" "$__bashful_shell" -c "$__bashful_script" ;;
+  esac
   unset __bashful_script __bashful_shell
 fi
