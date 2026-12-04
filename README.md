@@ -3,17 +3,17 @@
 Saves what each stage of an agent's pipeline wrote, so `build | grep error | head`
 still leaves you the full build output, not just the lines that made it
 through. Also covers each command in `a && b`, subshells and `$(...)`. When a
-command starts a second process, stderr gets one line when it ends, naming the
-folder and any program before the last that exited nonzero:
+command that started a second process ends, stderr names any program before the
+last that exited nonzero, and the folder if one of those or, for a command of 2 s
+or more, any program wrote more than reached you:
 
 ```
-[bashful] Each program's output (make, grep, ... 3 more, head) was saved to $BASHFUL_ROOT/<run>/. 2-grep exited 1.
+[bashful] Each part (make, grep, ... 3 more, head) saved to $BASHFUL_ROOT/<run>/. 2-grep exited 1.
 ```
 
-If a second program starts before anything was written, the folder line goes
-first instead, and only failed programs are named at the end. For this, output
-passes through bashful, except on a terminal, and its first half second waits
-for the line.
+If that holds before anything was written, the folder line goes first instead,
+and only failed programs are named at the end. For this, output passes through
+bashful, except on a terminal, where any command of 2 s or more names the folder.
 
 Runs are numbered `1/`, `2/`, …. `0-index.txt` lists each part with its exit code, line and
 byte counts, pid and command (with strace, also where stdin, stdout and stderr pointed), and

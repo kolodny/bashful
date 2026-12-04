@@ -47,6 +47,7 @@ for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
 
 user_cmd = label or cmd[-1] if len(cmd) > 2 and re.match(r'-\w*c$', cmd[-2]) else ' '.join(cmd)
 
+began = time.time()
 proc = subprocess.Popen(['strace', '-ff', '-q', '-ttt', '-y', '-xx', '-s', str((1 << 30) - 1),
                          '-e', 'trace=execve,write,writev,dup2,dup3,clone,clone3,fork,vfork',
                          '-o', f'{tmp}/t'] + cmd, stdout=rl and rl.out, stderr=rl and rl.err)
@@ -92,7 +93,6 @@ class Tracer:
         self.dir = os.path.join(tmp, 'staged')   # moved to out_dir once there are two parts
         os.makedirs(self.dir)
         self.dir_ready = False
-        self.asked = False      # the live line was tried
         self.dirty = False
         self.run = saver.Run()
 
@@ -187,11 +187,6 @@ class Tracer:
             for Q in self.parts:
                 self.close(Q)            # reopen under the new path on next write
         open(f"{self.dir}/{P['base']}.out", 'wb').close()
-        programs = [Q for Q in self.parts if not Q['root_shell'] and (Q['argv'] or Q['failed'])]
-        if self.dir_ready and not self.asked and len(programs) >= 2:   # the line names two programs
-            self.asked = True
-            global told
-            told = bool(rl) and rl.first(self.saved(False) + '\n')
 
     def close(self, P):
         for s in P['streams'].values():
@@ -377,6 +372,22 @@ class Tracer:
             f.write('\n'.join(lines) + '\n')
         os.replace(f'{out_dir}/0-index.txt.tmp', f'{out_dir}/0-index.txt')
 
+    def hidden(self, parts):
+        """One of these parts wrote more than reached the reader."""
+        return not rl or max(P['nout'] + P['nerr'] for P in parts) > rl.shown
+
+    def worth(self):
+        """Output was hidden, and repeating the run isn't cheap."""
+        return time.time() - began >= saver.SLOW and self.hidden(self.parts)
+
+    def tell(self):
+        """The line before any output, once the run is worth it."""
+        global told
+        if (told or not rl or rl.sent or not self.dir_ready or
+                sum(not P['root_shell'] and bool(P['argv'] or P['failed']) for P in self.parts) < 2 or not self.worth()):
+            return
+        told = rl.first(self.saved(False) + '\n')
+
     def saved(self, final):
         names = [os.path.basename((P['argv'] or P['failed'])[0])   # programs, not shell builtins
                  for P in (self.ordered() if final else self.parts) if not P['root_shell'] and (P['argv'] or P['failed'])]
@@ -384,7 +395,7 @@ class Tracer:
             names = names[:2] + ['...']
         elif len(names) > 4:
             names = names[:2] + [f'... {len(names) - 3} more', names[-1]]
-        return f"[bashful] Each program's output ({', '.join(names)}) {'was' if final else 'is being'} saved to {saver.shown(out_dir)}"
+        return f"[bashful] Each part ({', '.join(names)}) saved to {saver.shown(out_dir)}"
 
     def finish(self):
         for ps in self.phases.values():
@@ -401,15 +412,18 @@ class Tracer:
             P['n'] = i
             self.rename(P, self.part_name(P))
         self.write_index(final=True)
-        failed = [f"{P['base']} exited {P['exit']}" for P in order[:-1]
-                  if not P['root_shell'] and P['exit'] not in (None, '0', 'exec', 'detached', 'SIGPIPE')]
+        bad = [P for P in order[:-1] if not P['root_shell'] and P['exit'] not in (None, '0', 'exec', 'detached', 'SIGPIPE')]
+        failed = [f"{P['base']} exited {P['exit']}" for P in bad]
+        # A failure whose error didn't reach the reader: repeating the run won't show it either.
+        worth = self.worth() or bad and self.hidden(bad)
         if len(failed) > 3:
             failed[2:] = [f'... {len(failed) - 2} more']
-        line = self.saved(True) + (f". {', '.join(failed)}." if failed else '') + '\n'
-        if not told and not (rl and rl.first(line)):   # first: before held output
+        if told or not worth:
+            line = f"[bashful] {', '.join(failed)}.\n" if failed else ''
+        else:
+            line = self.saved(True) + (f". {', '.join(failed)}." if failed else '') + '\n'
+        if line and not (rl and rl.first(line)):
             note(line)
-        elif told and failed:
-            note(f"[bashful] {', '.join(failed)}.\n")
 
 
 tracer = Tracer()
@@ -436,6 +450,7 @@ try:
     # for each to wake), and they keep running untraced.
     while proc.poll() is None:
         safely(tracer.poll)
+        safely(tracer.tell)
         if tracer.root_exit is not None:
             try:
                 proc.wait(timeout=0.2)
@@ -472,7 +487,7 @@ if broken is None and not tracer.execs:   # strace never started the shell: safe
     if os.environ.get('BASHFUL_DEBUG'):
         note(f'[bashful] strace failed (exit {rc}), using PATH shims\n')
     if rl:
-        rl.release_and_handoff()
+        rl.handoff()
     os.execv(sys.executable, [sys.executable, '-I', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'shimrun.py'), root, label] + cmd)
 
 if detached:
@@ -483,7 +498,7 @@ if detached:
 try:
     safely(tracer.finish)
     if rl:
-        rl.release_and_handoff()
+        rl.handoff()
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
     os._exit(rc)

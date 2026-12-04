@@ -16,6 +16,24 @@ WIN = os.name == 'nt'
 unix_only = unittest.skipIf(WIN, 'needs a POSIX feature of Python or runs core/run directly')
 
 
+FAST = None   # a copy of core that names the folder however quick the run
+
+
+def setUpModule():
+    global FAST
+    FAST = os.path.join(tempfile.mkdtemp(prefix='bashful-fast-'), 'core')
+    shutil.copytree(CORE, FAST)
+    p = os.path.join(FAST, 'saver.py')
+    text = read(p)
+    assert '\nSLOW = 2 ' in text
+    with open(p, 'w') as f:
+        f.write(text.replace('\nSLOW = 2 ', '\nSLOW = 0 '))
+
+
+def tearDownModule():
+    shutil.rmtree(os.path.dirname(FAST), True)
+
+
 def read(path):
     with open(path) as f:
         return f.read()
@@ -53,8 +71,9 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix='bashful-test-')
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
-    def run_cmd(self, backend, shell, cmd, label='', stdin=None, timeout=30, merged=False, core=CORE, **extra):
+    def run_cmd(self, backend, shell, cmd, label='', stdin=None, timeout=30, merged=False, core=None, **extra):
         """Runs cmd the way a harness would; returns what was saved."""
+        core = core or FAST
         root = os.path.join(self.tmp, 'runs-%d' % len(os.listdir(self.tmp)))
         if backend == 'strace':
             argv = [os.path.join(core, 'run'), root] + (['--label', label] if label else []) + [shell, '-c', cmd]
@@ -71,7 +90,7 @@ class Base(unittest.TestCase):
         return Run(root, p, seconds)
 
     def pause(self):
-        """A shell-only wait (no program, so no part) past the relay's hold of early output."""
+        """A shell-only wait (no program, so no part): output so far reaches the reader first."""
         f = os.path.join(self.tmp, 'pause')
         if WIN:   # no os.mkfifo: MSYS's mkfifo, and the shell's form of the path
             f = subprocess.check_output(['cygpath', '-u', f], universal_newlines=True).strip()
@@ -97,13 +116,13 @@ class Capture(Base):
                 self.assertEqual(parts['sort'][0], 'w\nq\n')
                 self.assertEqual(parts['head'][0], 'w\n')
                 self.assertRegex(r.index, r'  2/0 +4/0 +\d+ +sort -r\n')
-                self.assertRegex(r.err, r"Each program's output \(sort, head(, \.\.\.)?\) (was|is being) saved to ")
+                self.assertRegex(r.err, r"Each part \(sort, head(, \.\.\.)?\) saved to ")
 
     def test_folder_named_by_bashful_root(self):
         for b, sh in self.each():
             with self.subTest(backend=b, shell=os.path.basename(sh)):
                 root = os.path.join(self.tmp, 'runs-%d' % len(os.listdir(self.tmp)))   # as run_cmd picks it
-                r = self.run_cmd(b, sh, 'echo a | cat | cat', BASHFUL_ROOT=root)
+                r = self.run_cmd(b, sh, 'printf "a\\nb\\n" | cat | head -1', BASHFUL_ROOT=root)
                 self.assertRegex(r.err, r'saved to \$BASHFUL_ROOT/%s/' % re.escape(os.path.basename(r.dir)))
 
     @unix_only
@@ -111,10 +130,10 @@ class Capture(Base):
         for b, sh in self.each():
             with self.subTest(backend=b, shell=os.path.basename(sh)):
                 root = os.path.join(self.tmp, 's-%s-%s' % (b, os.path.basename(sh)))
-                argv = ([os.path.join(CORE, 'run'), root] if b == 'strace' else
-                        [sys.executable, '-I', os.path.join(CORE, 'shimrun.py'), root, ''])
+                argv = ([os.path.join(FAST, 'run'), root] if b == 'strace' else
+                        [sys.executable, '-I', os.path.join(FAST, 'shimrun.py'), root, ''])
                 shown = [('(BASHFUL_ROOT=%s)' % root) in subprocess.run(
-                             argv + [sh, '-c', 'cat < /dev/null | cat'], env=env(BASHFUL_ROOT=root, BASHFUL_STARTED=s),
+                             argv + [sh, '-c', 'printf "a\\nb\\n" | cat | head -1'], env=env(BASHFUL_ROOT=root, BASHFUL_STARTED=s),
                              timeout=30, capture_output=True, text=True).stderr
                          for s in ('a', 'a', 'b')]
                 self.assertEqual(shown, [True, False, True])
@@ -133,39 +152,35 @@ class Capture(Base):
     def test_failed_stage_named_on_stderr(self):
         for b, sh in self.each():
             with self.subTest(backend=b, shell=os.path.basename(sh)):
-                r = self.run_cmd(b, sh, 'echo a | sh -c "cat; exit 3" | cat')
-                self.assertRegex(r.err, r' \d+-sh exited 3\.\n')
+                r = self.run_cmd(b, sh, 'echo a | sh -c "cat; exit 3" | cat', core=CORE)   # quick, nothing hidden: no folder
+                self.assertRegex(r.err, r'^\[bashful\] \d+-sh exited 3\.\n$')
                 self.assertNotRegex(self.run_cmd(b, sh, 'yes | head -1').err, 'exited')
+                r = self.run_cmd(b, sh, 'sh -c "echo why >&2; exit 3" 2>&1 | grep -c x', core=CORE)   # its error was hidden
+                self.assertRegex(r.err, r'^\[bashful\] Each part \(sh, grep\) saved to .*/\. 1-sh exited 3\.\n$')
 
-    @unittest.skipIf(WIN, 'no relay on Windows: the line always comes last')
-    def test_line_goes_first_without_earlier_output(self):
+    def test_line_only_when_slow_and_output_hidden(self):
         for b, sh in self.each():
             with self.subTest(backend=b, shell=os.path.basename(sh)):
-                r = self.run_cmd(b, sh, 'sleep 1 | sh -c "cat; exit 3" | cat; echo done', merged=True)
-                self.assertRegex(r.out, r"^\[bashful\] Each program's output \(sleep, sh, \.\.\.\) is being saved to .*/\ndone\n"
+                r = self.run_cmd(b, sh, 'seq 2 | cat | head -1', core=CORE, merged=True)   # quick
+                self.assertEqual(r.out, '1\n')
+                r = self.run_cmd(b, sh, 'sleep 2.2 | cat; seq 2 | cat', core=CORE, merged=True)   # all shown
+                self.assertEqual(r.out, '1\n2\n')
+                r = self.run_cmd(b, sh, 'seq 2 | head -1; sleep 2.2 | cat', core=CORE, merged=True)   # output came first
+                self.assertRegex(r.out, r"^1\n\[bashful\] Each part \(seq, head, sleep, cat\) saved to .*/\n$")
+                r = self.run_cmd(b, sh, 'seq 2 | (sleep 2.5; head -1); sh -c "exit 3" | cat', core=CORE, merged=True)
+                self.assertRegex(r.out, r"^\[bashful\] Each part \(.*, \.\.\.\) saved to .*/\n1\n"
                                         r"\[bashful\] \d+-sh exited 3\.\n$")
-                r = self.run_cmd(b, sh, 'echo early; sleep 1 | cat', merged=True)   # early output waits for the line
-                self.assertRegex(r.out, r"^\[bashful\] Each program's output \(sleep, cat, \.\.\.\) is being saved to .*/\nearly\n$")
-                r = self.run_cmd(b, sh, 'echo early; %s; sleep 1 | cat' % self.pause(), merged=True)
-                self.assertRegex(r.out, r"^early\n\[bashful\] Each program's output \(sleep, cat\) was saved to ")
 
     @unittest.skipUnless(WIN, 'Windows relay: threads, no live folder')
     def test_line_goes_first_on_windows(self):
         for b, sh in self.each():
             with self.subTest(backend=b, shell=os.path.basename(sh)):
-                r = self.run_cmd(b, sh, 'echo early | cat | cat; echo done', merged=True)
-                self.assertRegex(r.out, r"^\[bashful\] Each program's output \(cat, cat.*\) (is being|was) saved to .*/\nearly\ndone\n$")
-                self.assertIn('/%s/\n' % os.path.basename(r.dir), r.out)   # not os.sep: the shell reads the path
-                r = self.run_cmd(b, sh, 'echo a | cat | cat; echo e >&2')   # stderr stays stderr
-                self.assertEqual(r.out, 'a\n')
-                self.assertRegex(r.err, r"^\[bashful\] Each program's output .* (is being|was) saved to .*/\ne\n$")
-                r = self.run_cmd(b, sh, 'echo early; sleep 1 | cat', merged=True)   # early output waits for the line
-                self.assertRegex(r.out, r"^\[bashful\] Each program's output \(sleep, cat, \.\.\.\) is being saved to .*/\nearly\n$")
-                r = self.run_cmd(b, sh, 'sleep 1 | sh -c "cat; exit 3" | cat; echo done', merged=True)
-                self.assertRegex(r.out, r"^\[bashful\] Each program's output \(sleep, sh, \.\.\.\) is being saved to .*/\ndone\n"
-                                        r"\[bashful\] \d+-sh exited 3\.\n$")
-                r = self.run_cmd(b, sh, 'echo early; %s; sleep 1 | cat' % self.pause(), merged=True)   # past the hold
-                self.assertRegex(r.out, r"^early\n\[bashful\] Each program's output \(sleep, cat\) was saved to ")
+                r = self.run_cmd(b, sh, 'seq 3 | cat | head -1; echo e >&2')   # stderr stays stderr
+                self.assertEqual(r.out, '1\n')
+                self.assertRegex(r.err, r"\[bashful\] Each part .* saved to .*/%s/\n" % os.path.basename(r.dir))   # not os.sep: the shell reads the path
+                self.assertIn('e\n', r.err)
+                r = self.run_cmd(b, sh, 'seq 2 | (sleep 2.5; head -1)', core=CORE, merged=True)   # the folder is reserved first
+                self.assertRegex(r.out, r"^\[bashful\] Each part .* saved to .*/\n1\n$")
                 self.assertTrue(os.path.exists(os.path.join(r.dir, '0-index.txt')))   # files moved into the reserved folder
                 r = self.run_cmd(b, sh, 'echo only')   # one program: no line, output still comes
                 self.assertEqual((r.out, r.err), ('only\n', ''))
@@ -184,7 +199,7 @@ class Capture(Base):
                     while 'late' not in read(out) and time.time() - start < 5:
                         time.sleep(0.1)
                 self.assertEqual(p.returncode, 0)
-                self.assertRegex(read(out), r"^\[bashful\] .*\na\nlate\n$")
+                self.assertEqual(read(out), 'a\nlate\n')
 
     def test_long_failure_list_elided(self):
         for b, sh in self.each():
@@ -195,8 +210,8 @@ class Capture(Base):
     def test_long_program_list_elided(self):
         for b, sh in self.each():
             with self.subTest(backend=b, shell=os.path.basename(sh)):
-                r = self.run_cmd(b, sh, 'echo first; %s; echo a | cat | tr a b | sort | uniq | wc -l' % self.pause())
-                self.assertIn("output (cat, tr, ... 2 more, wc) was saved", r.err)
+                r = self.run_cmd(b, sh, 'echo first; %s; printf "%%s\\n" a a a a a a a a a a b | cat | tr a b | sort | uniq | wc -l' % self.pause())
+                self.assertIn("part (cat, tr, ... 2 more, wc) saved", r.err)
 
     def test_late_background_output_still_arrives(self):
         for b, sh in self.each():

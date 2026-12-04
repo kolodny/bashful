@@ -270,7 +270,7 @@ def write_index(folder, status, pids=None):
 
 
 live = False if WIN else None   # out_dir once linked there; False if it can't be
-told = False   # the line went first
+told = False   # the line went before any output
 rl = relay()
 
 
@@ -280,28 +280,41 @@ def saved(ps, f, final):
         names = names[:2] + ['...']
     elif len(names) > 4:
         names = names[:2] + ['... %d more' % (len(names) - 3), names[-1]]
-    return PREFIX + "Each program's output (%s) %s saved to %s" % (', '.join(names), 'was' if final else 'is being', saver.shown(f))
+    return PREFIX + "Each part (%s) saved to %s" % (', '.join(names), saver.shown(f))
 
 
 def promote():
     """Show the run at out_dir once there are two parts (one isn't worth a folder). A symlink:
     moving the folder would lose what a wrapper writes during the move."""
-    global live, told, out_dir
-    if WIN:   # symlinks need admin: reserve the number, files stay in staged until the end
-        try:
-            out_dir = saver.claim(root)
-        except OSError:
-            out_dir = ''   # not again; finish() claims one
-            return
-        told = bool(rl) and rl.first(saved(parts(staged), out_dir, False) + '\n')
-        return
+    global live, out_dir
     try:
         out_dir = saver.claim(root, lambda p: os.symlink(staged, p))
     except OSError:
         live = False
         return
     live = out_dir
-    told = bool(rl) and rl.first(saved(parts(out_dir), out_dir, False) + '\n')
+
+
+def hidden(f, ids):
+    """One of these parts wrote more than reached the reader."""
+    return not rl or max(count(f, i, 'out')[1] + count(f, i, 'err')[1] for i in ids) > rl.shown
+
+
+def worth(f, ids):
+    """Output was hidden, and repeating the run isn't cheap."""
+    return time.time() - began >= saver.SLOW and hidden(f, ids)
+
+
+def tell():
+    """The line before any output, once the run is worth it."""
+    global told, out_dir
+    f = folder()
+    ps = parts(f)
+    if told or not rl or rl.sent or len(ps) < 2 or not worth(f, [p[0] for p in ps]):
+        return
+    if not out_dir:   # Windows (symlinks need admin): reserve the number, files stay in staged until the end
+        out_dir = saver.claim(root)
+    told = rl.first(saved(ps, out_dir, False) + '\n')
 
 
 def folder():
@@ -344,11 +357,14 @@ def finish(rc):
                 os.rename(src, os.path.join(f, label + ext))
         os.rename(os.path.join(f, pid + '.meta'), os.path.join(f, label + '.meta'))
     write_index(f, 'finished (exit %s)' % rc, pids)
-    failed = []
+    failed, bad = [], []
     for label in list(names.values())[:-1]:
         code = (read(os.path.join(f, label + '.exit')) or '').strip()
         if code not in ('', '0', '141'):   # 141: SIGPIPE, as in `yes | head`
             failed.append('%s exited %s' % (label, code))
+            bad.append(label)
+    # A failure whose error didn't reach the reader: repeating the run won't show it either.
+    show = not told and (worth(f, list(names.values())) or bad and hidden(f, bad))
     if len(failed) > 3:
         failed[2:] = ['... %d more' % (len(failed) - 2)]
     for label in names.values():
@@ -357,11 +373,12 @@ def finish(rc):
                 os.remove(os.path.join(f, label + ext))
             except OSError:
                 pass
-    line = saved(ps, f, True) + ('. %s.' % ', '.join(failed) if failed else '') + '\n'
-    if not told and not (rl and rl.first(line)):   # first: before held output
+    if show:
+        line = saved(ps, f, True) + ('. %s.' % ', '.join(failed) if failed else '') + '\n'
+    else:
+        line = PREFIX + '%s.\n' % ', '.join(failed) if failed else ''
+    if line and not (rl and rl.first(line)):
         note(line)
-    elif told and failed:
-        note(PREFIX + '%s.\n' % ', '.join(failed))
 
 
 run = saver.Run()
@@ -411,14 +428,12 @@ def ended(pid):
 
 
 def pump(timeout):
-    """Save what tee sent; a fifo ends once its wrapper did (its tees are done). True if the bell rang."""
+    """Save what tee sent; a fifo ends once its wrapper did (its tees are done)."""
     global checked
     ready = select.select(list(pipes) + ([bell] if bell is not None else []), [], [], timeout)[0]
-    rang = False
     for fd in ready:
         if fd == bell:
             ring()
-            rang = True
             continue
         data = os.read(fd, 1 << 16)
         s = pipes[fd][0]
@@ -435,7 +450,6 @@ def pump(timeout):
             if p[1] is not None and ended(p[2]):
                 os.close(p[1])
                 p[1] = None
-    return rang
 
 
 def close_bell():
@@ -459,9 +473,6 @@ def close_bell():
 
 def handoff():
     """Background jobs' tees keep writing: a child reads their fifos (not saved) and the relay until they end."""
-    if rl:
-        with rl.lock:
-            rl.release()   # held output, after our line
     if not pipes:
         if rl:
             rl.handoff()
@@ -494,33 +505,28 @@ try:
     for s in (signal.SIGTERM, signal.SIGINT, getattr(signal, 'SIGHUP', signal.SIGTERM)):
         signal.signal(s, on_signal)
     # The child gets default handlers and SIGPIPE (restore_signals) and our fds, as after fork.
+    began = time.time()
     child = subprocess.Popen(argv, env=env, close_fds=False,
                              stdout=rl and rl.out, stderr=rl and rl.err)
     if rl:
         rl.started()
     try:
         last = time.time()   # the first check: after the bell had a chance
-        due = None   # when to move the folder: soon after a second program starts
         while child.poll() is None:
             if WIN:
                 time.sleep(0.05)
-                if out_dir is None and rl and not rl.sent and len(parts(staged)) >= 2:
-                    safely(promote)   # the line first, while output is still held
-                if time.time() - last >= 0.2:
-                    safely(cap, folder())
-            elif pump(0.01 if due else 0.05) and live is None and due is None and len(parts(staged)) >= 2:
-                due = time.time() + 0.1   # the rest of a pipeline starts too, for the line's names
-            if due and time.time() >= due:
-                due = None
-                if live is None:
-                    safely(promote)
+            else:
+                pump(0.05)
             if time.time() - last < 0.2:
                 continue
             last = time.time()
+            if WIN:
+                safely(cap, folder())
             if live is None and len(parts(staged)) >= 2:
                 safely(promote)
             if live:
                 safely(write_index, live, 'running')
+            safely(tell)
     except Stopped as e:
         if not WIN:   # on Windows, Ctrl-C reached the child through the console
             try:
@@ -540,7 +546,7 @@ try:
     if not WIN:
         safely(handoff)
     elif rl:
-        safely(rl.release_and_handoff)   # held output, after our line
+        safely(rl.handoff)
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
     os._exit(rc)

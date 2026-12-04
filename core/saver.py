@@ -5,6 +5,7 @@ import os, shutil
 
 LIMIT = 1 << 30
 HEAD = TAIL = 100 << 20
+SLOW = 2   # seconds: a quicker run is cheap to repeat, so its folder isn't named
 NOTE = ('Some output was not saved: each part keeps its first 100 MB in .out/.err and its last '
         '100 MB in .tail.out/.tail.err, and a run keeps 1 GB at most.')
 
