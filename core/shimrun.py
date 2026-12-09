@@ -256,17 +256,46 @@ def cap(folder):
             os.truncate(os.path.join(folder, n), frozen.get(n, 0))
 
 
+def owners():
+    """Windows: the shell Claude Code holds, plus its parent when that is Git's bash.exe launcher,
+    which is what Claude kills; the shell below it stays as an exec stub."""
+    import ctypes
+    from ctypes import wintypes
+    class Entry(ctypes.Structure):
+        _fields_ = [('size', wintypes.DWORD), ('usage', wintypes.DWORD), ('pid', wintypes.DWORD),
+                    ('heap', ctypes.c_void_p), ('module', wintypes.DWORD), ('threads', wintypes.DWORD),
+                    ('ppid', wintypes.DWORD), ('priority', wintypes.LONG), ('flags', wintypes.DWORD),
+                    ('exe', wintypes.WCHAR * 260)]
+    k = ctypes.WinDLL('kernel32')
+    k.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    snap = k.CreateToolhelp32Snapshot(2, 0)   # TH32CS_SNAPPROCESS
+    found = {}
+    e = Entry(); e.size = ctypes.sizeof(e)
+    ok = k.Process32FirstW(ctypes.c_void_p(snap), ctypes.byref(e))
+    while ok:
+        found[e.pid] = (e.ppid, e.exe.lower())
+        ok = k.Process32NextW(ctypes.c_void_p(snap), ctypes.byref(e))
+    k.CloseHandle(snap)
+    ppid, _ = found.get(owner, (0, ''))
+    return [owner] + [ppid] * (found.get(ppid, (0, ''))[1] in ('bash.exe', 'sh.exe'))
+
+
 def owner_gone():
-    """Windows: Claude Code kills its own bash.exe, which MSYS exec leaves as a stub above us;
-    Windows doesn't kill the processes below it."""
     import ctypes
     k = ctypes.WinDLL('kernel32')
-    h = k.OpenProcess(0x100000, False, owner)   # SYNCHRONIZE
-    if not h:
-        return True
-    gone = k.WaitForSingleObject(h, 0) == 0
-    k.CloseHandle(h)
-    return gone
+    k.OpenProcess.restype = ctypes.c_void_p
+    k.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    for pid in watched:
+        h = k.OpenProcess(0x100000, False, pid)   # SYNCHRONIZE
+        if not h:
+            return True
+        gone = k.WaitForSingleObject(h, 0) == 0
+        k.CloseHandle(h)
+        if gone:
+            return True
+    return False
 
 
 def write_index(folder, status, pids=None):
@@ -522,6 +551,7 @@ try:
         signal.signal(s, on_signal)
     # The child gets default handlers and SIGPIPE (restore_signals) and our fds, as after fork.
     began = time.time()
+    watched = WIN and owner and safely(owners) or [owner]
     child = subprocess.Popen(argv, env=env, close_fds=False,
                              stdout=rl and rl.out, stderr=rl and rl.err)
     if rl:
