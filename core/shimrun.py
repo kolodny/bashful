@@ -132,6 +132,7 @@ except Exception as e:   # e.g. disk full
 sh_paths = [shims, staged, fifos, tools['tee'], tools['mkfifo'], tools['rm']]
 if WIN:
     sh_paths = subprocess.check_output(['cygpath', '-u'] + sh_paths, universal_newlines=True).splitlines()
+owner = int(os.environ.pop('BASHFUL_OWNER', 0) or 0)   # Windows pid of the shell Claude Code holds
 env = dict(os.environ)
 env.update(zip(['BASHFUL_SHIM_DIR', 'BASHFUL_SHIM_RUN', 'BASHFUL_SHIM_FIFOS', 'BASHFUL_SHIM_TEE',
                 'BASHFUL_SHIM_MKFIFO', 'BASHFUL_SHIM_RM'], sh_paths), BASHFUL_SHIM_DEPTH='0')
@@ -255,6 +256,19 @@ def cap(folder):
             os.truncate(os.path.join(folder, n), frozen.get(n, 0))
 
 
+def owner_gone():
+    """Windows: Claude Code kills its own bash.exe, which MSYS exec leaves as a stub above us;
+    Windows doesn't kill the processes below it."""
+    import ctypes
+    k = ctypes.WinDLL('kernel32')
+    h = k.OpenProcess(0x100000, False, owner)   # SYNCHRONIZE
+    if not h:
+        return True
+    gone = k.WaitForSingleObject(h, 0) == 0
+    k.CloseHandle(h)
+    return gone
+
+
 def write_index(folder, status, pids=None):
     text = table(folder, pids)
     body = 'status: %s\ncommand: %s\npid: %d\n%s\n%s' % (status, user_cmd, child.pid, GAPS, text)
@@ -308,9 +322,11 @@ def worth(f, ids):
 def tell():
     """The line before any output, once the run is worth it."""
     global told, out_dir
+    if told or not rl or rl.sent:
+        return
     f = folder()
     ps = parts(f)
-    if told or not rl or rl.sent or len(ps) < 2 or not worth(f, [p[0] for p in ps]):
+    if len(ps) < 2 or not worth(f, [p[0] for p in ps]):
         return
     if not out_dir:   # Windows (symlinks need admin): reserve the number, files stay in staged until the end
         out_dir = saver.claim(root)
@@ -511,7 +527,7 @@ try:
     if rl:
         rl.started()
     try:
-        last = time.time()   # the first check: after the bell had a chance
+        last = capped = time.time()   # the first check: after the bell had a chance
         while child.poll() is None:
             if WIN:
                 time.sleep(0.05)
@@ -520,7 +536,11 @@ try:
             if time.time() - last < 0.2:
                 continue
             last = time.time()
-            if WIN:
+            if WIN and owner and owner_gone():
+                subprocess.call(['taskkill', '/PID', str(child.pid), '/T', '/F'],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if WIN and time.time() - capped >= 2:   # listing the folder costs more as it fills
+                capped = time.time()
                 safely(cap, folder())
             if live is None and len(parts(staged)) >= 2:
                 safely(promote)

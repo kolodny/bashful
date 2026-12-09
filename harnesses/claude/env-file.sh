@@ -73,6 +73,8 @@ else
   # Only Claude's own script, which holds the line that sourced this: some other
   # script around it (as in a shell started ahead) can't run a second time.
   case $__bashful_script in *__bashful_root=*)
+    # Windows: exec leaves this bash as a stub that Claude kills; the run must notice.
+    { read -r BASHFUL_OWNER < /proc/$$/winpid; } 2>/dev/null && export BASHFUL_OWNER
     exec "$__bashful_root/harnesses/claude/run-claude" "$__bashful_shell" -c "$__bashful_script" ;;
   esac
   unset __bashful_script __bashful_shell

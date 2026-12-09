@@ -185,6 +185,15 @@ class Capture(Base):
                 r = self.run_cmd(b, sh, 'echo only')   # one program: no line, output still comes
                 self.assertEqual((r.out, r.err), ('only\n', ''))
 
+    @unittest.skipUnless(WIN, 'Windows keeps the command running when the shell Claude holds is killed')
+    def test_command_stops_when_its_owner_dies_on_windows(self):
+        for b, sh in self.each():
+            with self.subTest(backend=b, shell=os.path.basename(sh)):
+                owner = subprocess.Popen(['sleep', '2'])
+                self.addCleanup(owner.kill)
+                r = self.run_cmd(b, sh, 'echo a | cat; sleep 30', BASHFUL_OWNER=str(owner.pid))
+                self.assertLess(r.seconds, 15)
+
     @unittest.skipUnless(WIN, 'Windows relay hands pipes to a copier process')
     def test_background_job_output_after_exit_on_windows(self):
         for b, sh in self.each():
