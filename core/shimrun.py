@@ -281,6 +281,40 @@ def owners():
     return [owner] + [ppid] * (found.get(ppid, (0, ''))[1] in ('bash.exe', 'sh.exe'))
 
 
+def job_for(pid):
+    """Windows: a Job Object holding the child, so killing it reaches every process it started,
+    including orphans whose MSYS exec stub died (taskkill /T can't find them)."""
+    import ctypes
+    k = ctypes.WinDLL('kernel32')
+    k.CreateJobObjectW.restype = ctypes.c_void_p
+    k.OpenProcess.restype = ctypes.c_void_p
+    k.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    made = k.CreateJobObjectW(None, None)
+    h = k.OpenProcess(0x0101, False, pid)   # PROCESS_TERMINATE | PROCESS_SET_QUOTA
+    ok = made and h and k.AssignProcessToJobObject(made, h)
+    if h:
+        k.CloseHandle(h)
+    return made if ok else None
+
+
+def kill_all(pid):
+    """Windows: not taskkill, which can't start (0xC0000142) once Claude has killed the shell
+    that owned our console."""
+    import ctypes
+    k = ctypes.WinDLL('kernel32')
+    k.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    k.OpenProcess.restype = ctypes.c_void_p
+    k.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    if job and k.TerminateJobObject(job, 1):
+        return
+    h = k.OpenProcess(0x0001, False, pid)   # PROCESS_TERMINATE
+    if h:
+        k.TerminateProcess(h, 1)
+        k.CloseHandle(h)
+
+
 def owner_gone():
     import ctypes
     k = ctypes.WinDLL('kernel32')
@@ -554,6 +588,7 @@ try:
     watched = WIN and owner and safely(owners) or [owner]
     child = subprocess.Popen(argv, env=env, close_fds=False,
                              stdout=rl and rl.out, stderr=rl and rl.err)
+    job = WIN and owner and safely(job_for, child.pid) or None
     if rl:
         rl.started()
     try:
@@ -567,8 +602,7 @@ try:
                 continue
             last = time.time()
             if WIN and owner and owner_gone():
-                subprocess.call(['taskkill', '/PID', str(child.pid), '/T', '/F'],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                kill_all(child.pid)
             if WIN and time.time() - capped >= 2:   # listing the folder costs more as it fills
                 capped = time.time()
                 safely(cap, folder())
