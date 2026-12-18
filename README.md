@@ -2,18 +2,28 @@
 
 Saves what each stage of an agent's pipeline wrote, so `build | grep error | head`
 still leaves you the full build output, not just the lines that made it
-through. Also covers each command in `a && b`, subshells and `$(...)`. When a
-command that started a second process ends, stderr names any program before the
-last that exited nonzero, and the folder if one of those or, for a command of 2 s
-or more, any program wrote more than reached you:
+through. Also covers each command in `a && b`, subshells and `$(...)`.
+
+While a command runs, a program whose output hasn't reached you is named on
+stderr 2 s after it wrote, along with any others that wrote in those 2 s, each
+with when it last wrote (at most 3 lines, each program once):
+
+```
+[bashful] 0.1s: 1-cat wrote 2232 bytes (300 lines), 2.8s: 2-grep wrote 123 bytes (10 lines); saved to $BASHFUL_ROOT/<run>/
+```
+
+When a command that started a second process ends, stderr names any program
+before the last that exited nonzero, and the folder if no line named it yet and
+one of those or, for a command of 2 s or more, any program wrote more than
+reached you:
 
 ```
 [bashful] Each part (make, grep, ... 3 more, head) saved to $BASHFUL_ROOT/<run>/. 2-grep exited 1.
 ```
 
-If that holds before anything was written, the folder line goes first instead,
-and only failed programs are named at the end. For this, output passes through
-bashful, except on a terminal, where any command of 2 s or more names the folder.
+Lines go first while nothing was written yet. For this, output passes through
+bashful, except on a terminal, where no program is named while it runs and any
+command of 2 s or more names the folder.
 
 Runs are numbered `1/`, `2/`, …. `0-index.txt` lists each part with its exit code, line and
 byte counts, pid and command (with strace, also where stdin, stdout and stderr pointed), and
@@ -51,7 +61,9 @@ ZDOTDIR = "/home/you/bashful/harnesses/codex/zsh"
 BASH_ENV = "/home/you/bashful/harnesses/codex/bash_env"
 ```
 
-Runs are saved in the temp folder: Claude's session folder (`$BASHFUL_ROOT` in
+Runs are saved in a `.bashful` folder if there is one in the command's folder or above,
+up to the repository's top (lines then give its path from there, as `../.bashful/<run>/`);
+else in the temp folder: Claude's session folder (`$BASHFUL_ROOT` in
 its commands; the first line after the conversation starts, resumes or compacts shows its value), `bashful/pi/` and `bashful/codex/`. Each run saves at most 1 GB. Once a folder passes 1 GB, the
 oldest runs are deleted.
 
@@ -72,7 +84,7 @@ python3 -m unittest
 - When it can't save (e.g. a read-only temp folder), it runs the command as
   is, silently. Set `BASHFUL_DEBUG=1` to print why.
 - Output of background processes after the command ends isn't saved.
-- Windows: tested with Git Bash and native Windows Python; the folder line
-  still goes first, but the folder stays empty until the command ends.
+- Windows: tested with Git Bash and native Windows Python; the folder stays
+  empty until the command ends.
 - Codex: needs zsh or bash as your login shell; overrides any `ZDOTDIR` or
   `BASH_ENV` you export.

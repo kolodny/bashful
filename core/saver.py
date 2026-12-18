@@ -6,6 +6,8 @@ import os, shutil
 LIMIT = 1 << 30
 HEAD = TAIL = 100 << 20
 SLOW = 2   # seconds: a quicker run is cheap to repeat, so its folder isn't named
+WINDOW = 2   # seconds from a part's unseen output to the line naming it, gathering others meanwhile
+LINES = 3    # such lines per run; a loop would add one every window
 NOTE = ('Some output was not saved: each part keeps its first 100 MB in .out/.err and its last '
         '100 MB in .tail.out/.tail.err, and a run keeps 1 GB at most.')
 
@@ -113,8 +115,13 @@ def move_into(src, dst):
 
 
 def shown(path):
-    """path/ as $BASHFUL_ROOT/<run>/ when it's a run in that folder, with the value once per
-    SessionStart (new, resumed, cleared or compacted conversation)."""
+    """path/ from here in a .bashful folder; else as $BASHFUL_ROOT/<run>/ when it's a run in that
+    folder, with the value once per SessionStart (new, resumed, cleared or compacted conversation)."""
+    if os.path.basename(os.path.dirname(path)) == '.bashful':
+        try:
+            return os.path.relpath(path).replace(os.sep, '/') + '/'
+        except ValueError:   # Windows: another drive
+            return path + '/'
     root = os.environ.get('BASHFUL_ROOT')
     if not root or os.path.dirname(path) != root:
         return path + '/'
@@ -131,3 +138,17 @@ def shown(path):
             f.write(started)
         s += ' (BASHFUL_ROOT=%s)' % root
     return s
+
+
+def heads_up(items, where, last):
+    """[bashful] 0.1s: 1-cat wrote 2232 bytes (300 lines), 2.8s: 2-grep wrote ...; items are
+    (part, seconds from the run's start to its last write, bytes, lines)."""
+    out, prev = [], None
+    for name, t, n, lines in items:
+        s = '%s wrote %d bytes (%d line%s)' % (name, n, lines, '' if lines == 1 else 's')
+        if prev is None or abs(t - prev) >= 0.2:
+            s = '%ss: %s' % (('%.1f' % t).rstrip('0').rstrip('.'), s)
+        prev = t
+        out.append(s)
+    return ('[bashful] ' + ', '.join(out) + ('; saved to ' + where if where else '') +
+            ("; later parts aren't listed." if last else '') + '\n')

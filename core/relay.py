@@ -123,6 +123,14 @@ class Relay:
                 pass
             return True
 
+    def say(self, text):
+        """Write text to stderr between chunks of the command's output."""
+        with self.lock:
+            try:
+                os.write(2, text.encode())
+            except OSError:
+                pass
+
     def stop(self):
         if not self.begun:   # the command never started
             return

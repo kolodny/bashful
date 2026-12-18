@@ -138,6 +138,20 @@ class Capture(Base):
                          for s in ('a', 'a', 'b')]
                 self.assertEqual(shown, [True, False, True])
 
+    def test_saved_in_a_bashful_folder_above(self):
+        repo = os.path.join(self.tmp, 'repo')
+        for d in ('.git', '.bashful', 'sub'):
+            os.makedirs(os.path.join(repo, d))
+        for sh in SHELLS:
+            with self.subTest(shell=os.path.basename(sh)):
+                p = subprocess.run([sys.executable, '-I', os.path.join(FAST, 'boot.py'), os.path.join(FAST, 'tracer.py'),
+                                    os.path.join(self.tmp, 'elsewhere'), '', sh, '-c', 'printf "a\\nb\\n" | cat | head -1'],
+                                   cwd=os.path.join(repo, 'sub'), env=env(), timeout=30, capture_output=True, text=True)
+                self.assertEqual(p.stdout, 'a\n')
+                self.assertRegex(p.stderr, r' saved to \.\./\.bashful/\d+/\n')
+        self.assertEqual(len(os.listdir(os.path.join(repo, '.bashful'))), len(SHELLS))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, 'elsewhere')))
+
     @unix_only
     def test_runs_numbered(self):
         for b, sh in self.each():
@@ -165,11 +179,19 @@ class Capture(Base):
                 self.assertEqual(r.out, '1\n')
                 r = self.run_cmd(b, sh, 'sleep 2.2 | cat; seq 2 | cat', core=CORE, merged=True)   # all shown
                 self.assertEqual(r.out, '1\n2\n')
-                r = self.run_cmd(b, sh, 'seq 2 | head -1; sleep 2.2 | cat', core=CORE, merged=True)   # output came first
-                self.assertRegex(r.out, r"^1\n\[bashful\] Each part \(seq, head, sleep, cat\) saved to .*/\n$")
+                r = self.run_cmd(b, sh, 'sleep 1.5; seq 2 | head -1; sleep 1', core=CORE, merged=True)   # ended before seq's window
+                self.assertRegex(r.out, r"^1\n\[bashful\] Each part \(.*\) saved to .*/\n$")
+
+    def test_parts_named_after_a_window(self):
+        for b, sh in self.each():
+            with self.subTest(backend=b, shell=os.path.basename(sh)):
                 r = self.run_cmd(b, sh, 'seq 2 | (sleep 2.5; head -1); sh -c "exit 3" | cat', core=CORE, merged=True)
-                self.assertRegex(r.out, r"^\[bashful\] Each part \(.*, \.\.\.\) saved to .*/\n1\n"
+                self.assertRegex(r.out, r"^\[bashful\] [\d.]+s: \d+-seq wrote 4 bytes \(2 lines\); saved to .*/\n1\n"
                                         r"\[bashful\] \d+-sh exited 3\.\n$")
+                r = self.run_cmd(b, sh, 'for i in 1 2 3 4; do seq 1; sleep 1.2; done > /dev/null', core=CORE, merged=True)
+                seq = r"\d+-seq wrote 2 bytes \(1 line\)"
+                self.assertRegex(r.out, r"^\[bashful\] [\d.]+s: %s(, [\d.]+s: %s)*; saved to .*/\n"
+                                        r"\[bashful\] [\d.]+s: %s(, [\d.]+s: %s)*\n$" % ((seq,) * 4))   # the folder once
 
     @unittest.skipUnless(WIN, 'Windows relay: threads, no live folder')
     def test_line_goes_first_on_windows(self):
@@ -180,7 +202,7 @@ class Capture(Base):
                 self.assertRegex(r.err, r"\[bashful\] Each part .* saved to .*/%s/\n" % os.path.basename(r.dir))   # not os.sep: the shell reads the path
                 self.assertIn('e\n', r.err)
                 r = self.run_cmd(b, sh, 'seq 2 | (sleep 2.5; head -1)', core=CORE, merged=True)   # the folder is reserved first
-                self.assertRegex(r.out, r"^\[bashful\] Each part .* saved to .*/\n1\n$")
+                self.assertRegex(r.out, r"^\[bashful\] [\d.]+s: \d+-seq wrote 4 bytes \(2 lines\); saved to .*/\n1\n$")
                 self.assertTrue(os.path.exists(os.path.join(r.dir, '0-index.txt')))   # files moved into the reserved folder
                 r = self.run_cmd(b, sh, 'echo only')   # one program: no line, output still comes
                 self.assertEqual((r.out, r.err), ('only\n', ''))

@@ -27,7 +27,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from relay import relay
 import saver
 rl = relay()
-told = False   # the line went first
+told = False   # the folder was named
+window = None   # when unseen output began waiting for a line
+said = 0        # lines naming parts
 
 inherited = {}
 for fd, own in (('0', 0), ('1', rl and rl.out or 1), ('2', rl and rl.err or 2)):
@@ -152,7 +154,7 @@ class Tracer:
         P = {'pid': pid, 'ts': ts, 'argv': argv, 'failed': None, 'fds': dict(fds), 'exit': None,
              'root_shell': False, 'lazy_ts': False, 'prog': os.path.basename(argv[0]) if argv else prog,
              'n': None, 'base': None, 'nout': 0, 'nerr': 0, 'lout': 0, 'lerr': 0, 'streams': {},
-             'alive': True, 'forked': False}
+             'alive': True, 'forked': False, 'last': None, 'named': False}
         self.phases.setdefault(pid, []).append(P)
         if argv is not None and not P['root_shell']:
             self.dirty = True
@@ -192,7 +194,7 @@ class Tracer:
         for s in P['streams'].values():
             s.close()
 
-    def append(self, P, stream, data):
+    def append(self, P, stream, data, ts):
         self.materialize(P)
         s = P['streams'].get(stream)
         if s is None:
@@ -200,6 +202,7 @@ class Tracer:
         s.write(data)
         P['n' + stream] += len(data)
         P['l' + stream] += data.count(b'\n')
+        P['last'] = ts
         self.dirty = True
 
     def handle(self, pid, line):
@@ -294,7 +297,7 @@ class Tracer:
                 b''.join(hexd(h) for h in str_re.findall(m.group(4).rsplit('], ', 1)[0])))
         if P['ts'] is None:
             P['ts'] = ts
-        self.append(P, stream, data)
+        self.append(P, stream, data, ts)
 
     def ordered(self):
         """Parts in process-tree order, each process's parts and children by start time."""
@@ -381,19 +384,32 @@ class Tracer:
         return time.time() - began >= saver.SLOW and self.hidden(self.parts)
 
     def tell(self):
-        """The line before any output, once the run is worth it."""
-        global told
-        if (told or not rl or rl.sent or not self.dir_ready or
-                sum(not P['root_shell'] and bool(P['argv'] or P['failed']) for P in self.parts) < 2 or not self.worth()):
+        """Every window, one line naming the parts whose output hasn't reached the reader."""
+        global told, window, said
+        if not rl or said >= saver.LINES or not self.dir_ready:
             return
-        told = rl.first(self.saved(False) + '\n')
+        unseen = [P for P in self.parts if not P['named'] and P['nout'] + P['nerr'] > rl.shown]
+        now = time.time()
+        if unseen and window is None:
+            window = now
+        if window is None or now - window < saver.WINDOW:
+            return
+        window = None
+        if not unseen:
+            return
+        said += 1
+        for P in unseen:
+            P['named'] = True
+        text = saver.heads_up([(P['base'], P['last'] - began, P['nout'] + P['nerr'], P['lout'] + P['lerr']) for P in unseen],
+                              None if told else saver.shown(out_dir), said == saver.LINES)
+        told = True
+        if not rl.first(text):
+            rl.say(text)
 
-    def saved(self, final):
+    def saved(self):
         names = [os.path.basename((P['argv'] or P['failed'])[0])   # programs, not shell builtins
-                 for P in (self.ordered() if final else self.parts) if not P['root_shell'] and (P['argv'] or P['failed'])]
-        if not final:   # more may come
-            names = names[:2] + ['...']
-        elif len(names) > 4:
+                 for P in self.ordered() if not P['root_shell'] and (P['argv'] or P['failed'])]
+        if len(names) > 4:
             names = names[:2] + [f'... {len(names) - 3} more', names[-1]]
         return f"[bashful] Each part ({', '.join(names)}) saved to {saver.shown(out_dir)}"
 
@@ -404,13 +420,13 @@ class Tracer:
                     s.finish()
         if not self.dir_ready:
             return
-        # Renumber to index order, in two steps to avoid name clashes.
         order = self.ordered()
-        for i, P in enumerate(order, 1):
-            self.rename(P, f"tmp{i}-{P['base']}")
-        for i, P in enumerate(order, 1):
-            P['n'] = i
-            self.rename(P, self.part_name(P))
+        if not said:   # renumber to index order, in two steps to avoid name clashes; named parts keep their names
+            for i, P in enumerate(order, 1):
+                self.rename(P, f"tmp{i}-{P['base']}")
+            for i, P in enumerate(order, 1):
+                P['n'] = i
+                self.rename(P, self.part_name(P))
         self.write_index(final=True)
         bad = [P for P in order[:-1] if not P['root_shell'] and P['exit'] not in (None, '0', 'exec', 'detached', 'SIGPIPE')]
         failed = [f"{P['base']} exited {P['exit']}" for P in bad]
@@ -421,7 +437,7 @@ class Tracer:
         if told or not worth:
             line = f"[bashful] {', '.join(failed)}.\n" if failed else ''
         else:
-            line = self.saved(True) + (f". {', '.join(failed)}." if failed else '') + '\n'
+            line = self.saved() + (f". {', '.join(failed)}." if failed else '') + '\n'
         if line and not (rl and rl.first(line)):
             note(line)
 

@@ -184,6 +184,9 @@ def size(path):
         return 0
 
 
+metas = {}   # .meta path -> (mtime_ns, name, args)
+
+
 def parts(folder):
     """[(id, mtime_ns, name, args)] in start order."""
     found = []
@@ -192,14 +195,18 @@ def parts(folder):
             continue
         pid = n[:-5]
         p = os.path.join(folder, n)
-        try:
-            t = os.stat(p).st_mtime_ns
-        except OSError:
-            continue
-        raw = read(p, 'rb') or b''
-        head, _, rest = raw.partition(b'\n')
-        args = [a.decode('utf-8', 'replace') for a in rest.split(b'\0')[:-1]]
-        found.append((pid, t, head.decode('utf-8', 'replace'), args))
+        m = metas.get(p)
+        if m is None:
+            try:
+                t = os.stat(p).st_mtime_ns
+            except OSError:
+                continue
+            raw = read(p, 'rb') or b''
+            head, _, rest = raw.partition(b'\n')
+            m = (t, head.decode('utf-8', 'replace'), [a.decode('utf-8', 'replace') for a in rest.split(b'\0')[:-1]])
+            if os.path.exists(os.path.join(folder, pid + '.out')):   # made after the .meta was written
+                metas[p] = m
+        found.append((pid,) + m)
     # By pid: pipeline stages start at nearly the same moment, but are forked left to right.
     found.sort(key=lambda x: (int(re.match(r'\d+', x[0]).group()), x[1]))
     return found
@@ -351,11 +358,9 @@ told = False   # the line went before any output
 rl = relay()
 
 
-def saved(ps, f, final):
+def saved(ps, f):
     names = [p[2] for p in ps]
-    if not final:   # more may come
-        names = names[:2] + ['...']
-    elif len(names) > 4:
+    if len(names) > 4:
         names = names[:2] + ['... %d more' % (len(names) - 3), names[-1]]
     return PREFIX + "Each part (%s) saved to %s" % (', '.join(names), saver.shown(f))
 
@@ -382,18 +387,64 @@ def worth(f, ids):
     return time.time() - began >= saver.SLOW and hidden(f, ids)
 
 
+def written(f, pid):
+    """Bytes the part wrote, and when it last did."""
+    n, last = 0, 0
+    for e in ('out', 'err'):
+        s = streams.get((pid, e))
+        for p in (os.path.join(f, '%s.%s' % (pid, e)), os.path.join(f, '%s.tail.%s' % (pid, e))):
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            last = max(last, st.st_mtime)
+            n += 0 if s else st.st_size
+        n += s.total if s else 0
+    return n, last
+
+
+named = set()   # parts named in a line
+quiet = set()   # parts that ended with nothing unseen: shown only grows, so they never will
+window = None   # when unseen output began waiting for a line
+said = 0        # lines
+
+
 def tell():
-    """The line before any output, once the run is worth it."""
-    global told, out_dir
-    if told or not rl or rl.sent:
+    """Every window, one line naming the parts whose output hasn't reached the reader."""
+    global told, out_dir, window, said
+    if not rl or said >= saver.LINES:
         return
     f = folder()
     ps = parts(f)
-    if len(ps) < 2 or not worth(f, [p[0] for p in ps]):
+    if len(ps) < 2:
+        return
+    unseen = []
+    for k, (pid, _, name, _) in enumerate(ps, 1):
+        if pid in named or pid in quiet:
+            continue
+        n, last = written(f, pid)
+        if n > rl.shown:
+            unseen.append((pid, '%d-%s' % (k, name), last - began, n))
+        elif os.path.exists(os.path.join(f, pid + '.exit')):
+            quiet.add(pid)
+    now = time.time()
+    if unseen and window is None:
+        window = now
+    if window is None or now - window < saver.WINDOW:
+        return
+    window = None
+    if not unseen:
         return
     if not out_dir:   # Windows (symlinks need admin): reserve the number, files stay in staged until the end
         out_dir = saver.claim(root)
-    told = rl.first(saved(ps, out_dir, False) + '\n')
+    said += 1
+    named.update(u[0] for u in unseen)
+    text = saver.heads_up([(label, t, n, count(f, pid, 'out')[0] + count(f, pid, 'err')[0])
+                           for pid, label, t, n in unseen],
+                          None if told else saver.shown(out_dir), said == saver.LINES)
+    told = True
+    if not rl.first(text):
+        rl.say(text)
 
 
 def folder():
@@ -453,7 +504,7 @@ def finish(rc):
             except OSError:
                 pass
     if show:
-        line = saved(ps, f, True) + ('. %s.' % ', '.join(failed) if failed else '') + '\n'
+        line = saved(ps, f) + ('. %s.' % ', '.join(failed) if failed else '') + '\n'
     else:
         line = PREFIX + '%s.\n' % ', '.join(failed) if failed else ''
     if line and not (rl and rl.first(line)):
@@ -495,8 +546,7 @@ def listen(pid):
 
 
 def ended(pid):
-    if os.path.exists(os.path.join(folder(), pid + '.exit')):
-        return True
+    """Its wrapper is gone, so both tees are. Not .exit: that comes before the stderr tee may have opened its fifo."""
     try:
         os.kill(int(pid.rsplit('.', 1)[-1]), 0)   # env-file.sh's ids are <stage pid>.<pid>
     except ProcessLookupError:

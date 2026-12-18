@@ -71,6 +71,22 @@ def sweep(root):
         total -= size
 
 
+def local(d):
+    """A .bashful folder here or above, up to the repository's top."""
+    while True:
+        p = os.path.join(d, ".bashful")
+        if os.path.isdir(p):
+            return p.replace(os.sep, "/")   # the shell reads the path
+        if os.path.exists(os.path.join(d, ".git")) or os.path.dirname(d) == d:
+            return None
+        d = os.path.dirname(d)
+
+
+try:
+    root = sys.argv[2] = local(os.getcwd()) or root
+except OSError:
+    pass
+
 try:
     sweep(root)
 except OSError:
