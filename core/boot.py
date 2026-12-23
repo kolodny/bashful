@@ -46,7 +46,7 @@ def done(run):
     """Finished, or its shell is gone (killed outright). No index yet: just moved in, running."""
     try:
         with open(os.path.join(run, "0-index.txt")) as f:
-            head = f.read(4096)
+            head = f.read(1 << 20)   # the command comes first, in full
     except OSError:
         return False
     pid = re.search(r"^pid: (\d+)$", head, re.M)

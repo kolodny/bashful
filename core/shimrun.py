@@ -341,7 +341,7 @@ def owner_gone():
 
 def write_index(folder, status, pids=None):
     text = table(folder, pids)
-    body = 'status: %s\ncommand: %s\npid: %d\n%s\n%s' % (status, user_cmd, child.pid, GAPS, text)
+    body = 'command: %s\npid: %d\nstatus: %s\n%s\n%s' % (user_cmd, child.pid, status, GAPS, text)
     if frozen is not None:
         body += '\nSaving stopped at 1 GB; later output was not saved.\n'
     if run.dropped:

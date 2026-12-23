@@ -293,8 +293,11 @@ class Tracer:
             stream = 'out' if target == o1 else 'err' if target == o2 else None
         if stream is None:
             return
-        data = (hexd(str_re.match(m.group(4)).group(1)) if call == 'write' else
-                b''.join(hexd(h) for h in str_re.findall(m.group(4).rsplit('], ', 1)[0])))
+        if call == 'write':
+            s = str_re.match(m.group(4))   # NULL for an empty write, as Node does
+            data = hexd(s.group(1)) if s else b''
+        else:
+            data = b''.join(hexd(h) for h in str_re.findall(m.group(4).rsplit('], ', 1)[0]))
         if P['ts'] is None:
             P['ts'] = ts
         self.append(P, stream, data, ts)
@@ -365,7 +368,7 @@ class Tracer:
         self.dirty = False
         if not self.dir_ready:
             return
-        lines = [f'command: {user_cmd}', f"status: {'finished' if final else 'running'}", f'pid: {self.root}', '']
+        lines = [f'command: {user_cmd}', f'pid: {self.root}', f"status: {'finished' if final else 'running'}", '']
         lines += self.table()
         if any(P['exit'] == 'detached' for P in self.parts):
             lines += ['', '"detached": still running when the command ended; later output isn\'t saved.']

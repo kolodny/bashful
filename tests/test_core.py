@@ -70,6 +70,8 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix='bashful-test-')
         self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.tmp)   # not this repo's .bashful
 
     def run_cmd(self, backend, shell, cmd, label='', stdin=None, timeout=30, merged=False, core=None, **extra):
         """Runs cmd the way a harness would; returns what was saved."""
@@ -256,6 +258,14 @@ class Capture(Base):
                 time.sleep(0.5)   # the copier cuts saved files every 0.2 s
                 saved = ''.join(read(os.path.join(r.dir, f)) for f in os.listdir(r.dir) if f != '0-index.txt')
                 self.assertNotIn('late', saved)   # written after the command ended
+
+    @unittest.skipUnless(shutil.which('node'), 'needs node, whose empty write strace logs as NULL')
+    def test_empty_write(self):
+        for b, sh in self.each():
+            with self.subTest(backend=b, shell=os.path.basename(sh)):
+                r = self.run_cmd(b, sh, "node -e \"process.stdout.write(Buffer.alloc(0)); console.log('a')\" | cat")
+                self.assertEqual((r.out, r.err), ('a\n', ''))
+                self.assertEqual(r.parts()['node'][0], 'a\n')
 
     def test_stderr_saved(self):
         for b, sh in self.each():
