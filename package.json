@@ -7,7 +7,7 @@
       "./harnesses/pi/extension.ts"
     ]
   },
-  "version": "0.5.1",
+  "version": "0.5.2",
   "author": "Moshe Kolodny",
   "license": "MIT",
   "repository": {

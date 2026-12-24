@@ -52,6 +52,9 @@ user_cmd = label or cmd[-1] if len(cmd) > 2 and re.match(r'-\w*c$', cmd[-2]) els
 began = time.time()
 proc = subprocess.Popen(['strace', '-ff', '-q', '-ttt', '-y', '-xx', '-s', str((1 << 30) - 1),
                          '-e', 'trace=execve,write,writev,dup2,dup3,clone,clone3,fork,vfork',
+                         # Contents only for fds 1 and 2, as a dump after the call: with them in the
+                         # call, a program writing a big file filled the disk with its hex copy.
+                         '-e', 'raw=write,writev', '-e', 'write=1,2',
                          '-o', f'{tmp}/t'] + cmd, stdout=rl and rl.out, stderr=rl and rl.err)
 if rl:
     rl.started()
@@ -61,7 +64,8 @@ str_re = re.compile(rf'"({HEX})"')
 exec_re = re.compile(rf'^execve\("{HEX}", \[(.*?)\](?:, | /\*).*\)\s+= (0|-1 \w+)')
 fork_re = re.compile(r'^(?:clone3?|v?fork)\(.*\)\s+= (\d+)$')
 dup_re = re.compile(rf'^dup[23]\(.* = ([012])<({HEX})>$')
-io_re = re.compile(rf'^(write|writev)\((\d+)<({HEX})>, (.*)')
+io_re = re.compile(r'^writev?\(0x([0-9a-f]+), ')
+dump_re = re.compile(r'^ \| [0-9a-f]{5,}  ((?:[0-9a-f]{2} ){1,8})(?: ((?:[0-9a-f]{2} ){1,8}))?')   # 16 bytes in two groups
 exit_re = re.compile(r'^\+\+\+ (?:exited with (\d+)|killed by (SIG\w+))')
 hexd = lambda h: bytes.fromhex(h.replace('\\x', ''))
 hexs = lambda h: hexd(h).decode(errors='replace')
@@ -74,7 +78,7 @@ except (OSError, AttributeError):
 
 
 def free(f):
-    """strace's log holds a hex copy of everything written: free what was read."""
+    """strace's log holds a hex copy of what went to stdout and stderr: free what was read."""
     if fallocate:
         fallocate(f.fileno(), 3, 0, f.tell())   # FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE
 
@@ -124,6 +128,7 @@ class Tracer:
                     r[0].close()   # else thousands of processes exhaust our fds
                     r[2] = True
                     break
+            self.flush(pid)
         if self.dirty:
             self.write_index()
 
@@ -205,8 +210,24 @@ class Tracer:
         P['last'] = ts
         self.dirty = True
 
+    def flush(self, pid):
+        """Save the dump read so far of the last write."""
+        d = self.state.get(pid, {}).get('dump')
+        if d and d[3]:
+            self.append(d[0], d[1], bytes(d[3]), d[2])
+            d[3] = bytearray()
+
     def handle(self, pid, line):
         st = self.state[pid]
+        if line.startswith(' | '):   # the dump of a write to fd 1 or 2
+            m = dump_re.match(line)
+            if m and st.get('dump'):
+                st['dump'][3] += bytes.fromhex(m.group(1) + (m.group(2) or ''))
+            return
+        if line.startswith(' * '):   # writev's buffer header
+            return
+        self.flush(pid)
+        st['dump'] = None
         me = st['owner'] or pid
         fds = st['fds']
         ts, _, line = line.partition(' ')
@@ -281,10 +302,12 @@ class Tracer:
                 P['fds'][m.group(1)] = fds[m.group(1)]
             return
         m = io_re.match(line)
-        if not m or m.group(2) not in ('1', '2'):
+        if not m:
             return
-        call, fd, target = m.group(1), m.group(2), hexs(m.group(3))
-        fds[fd] = target
+        fd = str(int(m.group(1), 16))
+        if fd not in ('1', '2'):
+            return
+        target = fds.get(fd)
         # Classify by destination, not fd: shells do `>&2` by pointing fd 1 at stderr.
         o1, o2 = P['fds'].get('1'), P['fds'].get('2')
         if o1 == o2:
@@ -293,14 +316,9 @@ class Tracer:
             stream = 'out' if target == o1 else 'err' if target == o2 else None
         if stream is None:
             return
-        if call == 'write':
-            s = str_re.match(m.group(4))   # NULL for an empty write, as Node does
-            data = hexd(s.group(1)) if s else b''
-        else:
-            data = b''.join(hexd(h) for h in str_re.findall(m.group(4).rsplit('], ', 1)[0]))
         if P['ts'] is None:
             P['ts'] = ts
-        self.append(P, stream, data, ts)
+        st['dump'] = [P, stream, ts, bytearray()]
 
     def ordered(self):
         """Parts in process-tree order, each process's parts and children by start time."""
